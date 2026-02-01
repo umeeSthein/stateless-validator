@@ -294,7 +294,7 @@ where
         .with_database_ref(db)
         .with_bundle_update()
         .build();
-    let evm_env = create_evm_env(&block.header, chain_spec);
+    let mut evm_env = create_evm_env(&block.header, chain_spec);
 
     let executor_factory = MegaBlockExecutorFactory::new(
         chain_spec.clone(),
@@ -307,11 +307,19 @@ where
         "[Replay Block] block_number={}, block_hash={:?}, hardfork={:?}",
         block.header.number, block.header.hash, hardfork
     );
-    let block_limits = if let Some(hardfork) = hardfork {
+    let mut block_limits = if let Some(hardfork) = hardfork {
         BlockLimits::from_hardfork_and_block_gas_limit(hardfork, block.header.gas_limit)
     } else {
         BlockLimits::no_limits().with_block_gas_limit(block.header.gas_limit)
     };
+
+    // This code will not be merged into the develop branch. It is used as a temporary emergency fix
+    // for a replayer failure issue in testnet v2. The final fix will be completed by another pull
+    // request. see: https://applink.larksuite.com/client/message/link/open?token=AmefOswFgAAMaX2pGWDATuA%3D
+    if block.header.number == 9990908 {
+        block_limits = block_limits.with_block_gas_limit(u64::MAX);
+        evm_env.block_env.gas_limit = u64::MAX;
+    }
 
     let execution_context = MegaBlockExecutionCtx::new(
         block.header.parent_hash,
