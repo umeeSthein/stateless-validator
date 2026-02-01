@@ -316,7 +316,7 @@ where
     // This code will not be merged into the develop branch. It is used as a temporary emergency fix
     // for a replayer failure issue in testnet v2. The final fix will be completed by another pull
     // request. see: https://applink.larksuite.com/client/message/link/open?token=AmefOswFgAAMaX2pGWDATuA%3D
-    if block.header.number == 9990908 {
+    if block.header.number == 9991184 {
         block_limits = block_limits.with_block_gas_limit(u64::MAX);
         evm_env.block_env.gas_limit = u64::MAX;
     }
