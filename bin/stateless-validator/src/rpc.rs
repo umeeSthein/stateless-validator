@@ -1,5 +1,5 @@
 //! RPC client for fetching missing data during stateless validation.
-use std::time::Instant;
+use std::{path::PathBuf, time::Instant};
 
 use alloy_primitives::{B256, Bytes, U64};
 use alloy_provider::{Provider, ProviderBuilder, RootProvider};
@@ -12,6 +12,22 @@ use serde::{Deserialize, Serialize};
 use validator_core::{executor::verify_block_integrity, withdrawals::MptWitness};
 
 use crate::metrics;
+
+/// Serialized witness data read from local `.w` files.
+///
+/// Contains all necessary information to verify the state transition
+/// and execution of a block without requiring the full state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WitnessFileContent {
+    /// Hash of operation attributes for execution verification
+    pub op_attributes_hash: B256,
+    /// Parent block hash for chain continuity verification
+    pub parent_hash: B256,
+    /// Cryptographic witness proving state transitions
+    pub salt_witness: SaltWitness,
+    /// MPT witness for withdrawal proof verification
+    pub withdrawal_witness: MptWitness,
+}
 
 /// Response from `mega_setValidatedBlocks` RPC call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +48,8 @@ pub struct RpcClient {
     pub data_provider: RootProvider<Optimism>,
     /// Witness provider for fetching SALT witness data.
     pub witness_provider: RootProvider,
+    /// Optional directory path for reading witness files from disk instead of RPC.
+    witness_dir: Option<PathBuf>,
 }
 
 impl RpcClient {
@@ -52,7 +70,14 @@ impl RpcClient {
                 .connect_http(data_api.parse().context("Failed to parse API URL")?),
             witness_provider: ProviderBuilder::default()
                 .connect_http(witness_api.parse().context("Failed to parse API URL")?),
+            witness_dir: None,
         })
+    }
+
+    /// Sets the witness directory for reading witness files from disk.
+    pub fn with_witness_dir(mut self, witness_dir: PathBuf) -> Self {
+        self.witness_dir = Some(witness_dir);
+        self
     }
 
     /// Gets contract bytecode for a code hash.
@@ -156,7 +181,30 @@ impl RpcClient {
         result
     }
 
+    /// Reads witness data from a local `.w` file on disk.
+    ///
+    /// File path: `{witness_dir}/backup/witness/{number >> 10}/{number}.{hash}.w`
+    fn read_witness_from_file(
+        witness_dir: &std::path::Path,
+        number: u64,
+        hash: B256,
+    ) -> Result<(SaltWitness, MptWitness)> {
+        let path = witness_dir
+            .join("backup/witness")
+            .join((number >> 10).to_string())
+            .join(format!("{number}.{hash}.w"));
+        let data = std::fs::read(&path)
+            .map_err(|e| eyre!("Failed to read witness file {}: {e}", path.display()))?;
+        let (content, _): (WitnessFileContent, usize) =
+            bincode::serde::decode_from_slice(&data, bincode::config::legacy())
+                .map_err(|e| eyre!("Failed to deserialize witness file {}: {e}", path.display()))?;
+        Ok((content.salt_witness, content.withdrawal_witness))
+    }
+
     /// Gets execution witness data for a specific block.
+    ///
+    /// When `witness_dir` is configured, tries to read from a local file first,
+    /// falling back to RPC on failure.
     ///
     /// # Arguments
     /// * `number` - Block number to fetch witness data for
@@ -169,6 +217,33 @@ impl RpcClient {
     /// # Errors
     /// Returns error if block hash doesn't exist, witness unavailable
     pub async fn get_witness(&self, number: u64, hash: B256) -> Result<(SaltWitness, MptWitness)> {
+        // Try reading from local file first if witness_dir is configured
+        if let Some(ref witness_dir) = self.witness_dir {
+            let dir = witness_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                Self::read_witness_from_file(&dir, number, hash)
+            })
+            .await
+            {
+                Ok(Ok(result)) => {
+                    tracing::debug!(
+                        "Witness loaded from file for block {number} ({hash})"
+                    );
+                    return Ok(result);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "Failed to load witness from file for block {number}, falling back to RPC: {e}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Witness file read task panicked for block {number}, falling back to RPC: {e}"
+                    );
+                }
+            }
+        }
+
         let start = Instant::now();
         let result = self
             .witness_provider

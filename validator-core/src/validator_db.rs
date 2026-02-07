@@ -12,17 +12,14 @@
 //!
 //! ## Database Schema
 //!
-//! The database consists of 9 specialized tables:
+//! The database consists of 6 on-disk tables plus an in-memory pending block store:
 //! - `CANONICAL_CHAIN`: Local view of the canonical blockchain (BlockNumber → (BlockHash, PostStateRoot, PostWithdrawalsRoot))
 //! - `REMOTE_CHAIN`: Remote chain used to guide chain advancement (BlockNumber → BlockHash)
-//! - `TASK_LIST`: Queue of pending validation tasks (BlockNumber, BlockHash) → ()
-//! - `ONGOING_TASKS`: Tasks currently being processed by workers
-//! - `BLOCK_DATA`: Complete block data required for validation (BlockHash → Block)
-//! - `WITNESSES`: Cryptographic witness data for stateless validation (BlockHash → SaltWitness)
 //! - `VALIDATION_RESULTS`: Outcomes with block identifiers and status (BlockHash → ValidationResult)
 //! - `BLOCK_RECORDS`: Complete history including forks for efficient pruning (BlockNumber, BlockHash) → ()
 //! - `CONTRACTS`: On-demand contract bytecode cache (CodeHash → Bytecode)
 //! - `GENESIS_CONFIG`: Genesis configuration stored on first run (singleton key → Genesis JSON)
+//! - `pending_blocks` (in-memory): BTreeMap of pending validation tasks keyed by (block_number, block_hash)
 //!
 //! ## Chain Synchronization
 //!
@@ -49,15 +46,14 @@
 //! - `get_validation_result()` - Retrieve validation outcomes for chain progression decisions
 //! - `get_local_tip()` - Get the current local chain head
 //! - `prune_history()` - Remove old block data to control storage usage
-//! - `recover_interrupted_tasks()` - Move crashed worker tasks back to pending queue
 //!
 //! **For Validation Workers:**
-//! - `get_next_task()` - Claim next validation task atomically with block and witness data
-//! - `complete_validation()` - Store validation results and mark task as finished
+//! - `get_next_task()` - Claim next validation task atomically from in-memory pending blocks
+//! - `complete_validation()` - Store validation results
 //! - `add_contract_codes()` - Cache contract bytecodes needed during validation in batch
 //! - `get_contract_codes()` - Retrieve cached contract bytecodes by code hashes in batch
 
-use std::{collections::HashMap, fmt};
+use std::{collections::BTreeMap, collections::HashMap, fmt, sync::Mutex};
 
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber};
@@ -99,59 +95,6 @@ const CANONICAL_CHAIN: TableDefinition<u64, ([u8; 32], [u8; 32], [u8; 32])> =
 /// Updated via grow_remote_chain() (add unvalidated blocks) and rollback_chain().
 const REMOTE_CHAIN: TableDefinition<u64, [u8; 32]> = TableDefinition::new("remote_chain");
 
-/// Queue of validation tasks awaiting processing by workers.
-///
-/// **Schema:** Maps (BlockNumber, BlockHash) as (u64, [u8; 32]) to unit type (())
-/// - Key: (Block number, Block hash) as (BlockNumber as u64, BlockHash as [u8; 32])
-/// - Value: Unit type (()) - presence in table indicates pending task
-///
-/// Tasks are automatically ordered by block number. Workers call get_next_task()
-/// to atomically move tasks from here to ONGOING_TASKS. Added by main orchestrator
-/// via add_validation_task().
-const TASK_LIST: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("task_list");
-
-/// Tasks currently being processed by validation workers.
-///
-/// **Schema:** Maps (BlockNumber, BlockHash) as (u64, [u8; 32]) to unit type (())
-/// - Key: (Block number, Block hash) as (BlockNumber as u64, BlockHash as [u8; 32])
-/// - Value: Unit type (()) - presence in table indicates task in progress
-///
-/// Prevents duplicate work on the same block. Tasks moved here from TASK_LIST
-/// during get_next_task() and removed on completion. Moved back to TASK_LIST
-/// during crash recovery via recover_interrupted_tasks().
-const ONGOING_TASKS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("ongoing_tasks");
-
-/// Complete block data required for validation execution.
-///
-/// **Schema:** Maps BlockHash ([u8; 32]) to serialized Block<Transaction> (Vec<u8>)
-/// - Key: Block hash as BlockHash ([u8; 32])
-/// - Value: Serialized Block<Transaction> data as Vec<u8>
-///
-/// Stores serialized Block<Transaction> data including headers and transactions.
-/// Retrieved by workers during validation and pruned via prune_history()
-/// to control storage usage.
-const BLOCK_DATA: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("block_data");
-
-/// Witness data required for stateless blockchain validation.
-///
-/// **Schema:** Maps BlockHash ([u8; 32]) to serialized SaltWitness (Vec<u8>)
-/// - Key: Block hash as BlockHash ([u8; 32])
-/// - Value: Serialized SaltWitness data as Vec<u8>
-///
-/// Contains cryptographic proofs and state information that enables validation
-/// without full blockchain state. Retrieved alongside block data during
-/// get_next_task() for validation execution.
-const WITNESSES: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("witnesses");
-
-/// MPT witness data required for validating withdrawal transactions.
-///
-/// **Schema:** Maps BlockHash ([u8; 32]) to serialized MPT witness data (Vec<u8>)
-/// - Key: Block hash as BlockHash ([u8; 32])
-/// - Value: Serialized MPT witness data as Vec<u8>
-///
-/// Contains cryptographic proofs and state information that enables withdrawal validation
-/// without full blockchain state. Always used alongside with the [`WITNESSES`] table.
-const MPT_WITNESSES: TableDefinition<[u8; 32], Vec<u8>> = TableDefinition::new("mpt_witnesses");
 
 /// Outcomes of completed block validation attempts.
 ///
@@ -265,18 +208,12 @@ impl_database_error_from!(
 
 #[derive(Clone, Copy, Debug)]
 pub enum MissingDataKind {
-    BlockData,
-    Witness,
-    MptWitness,
     ValidationResult,
 }
 
 impl fmt::Display for MissingDataKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self {
-            MissingDataKind::BlockData => "block data",
-            MissingDataKind::Witness => "witness",
-            MissingDataKind::MptWitness => "mpt witness",
             MissingDataKind::ValidationResult => "validation result",
         };
         f.write_str(label)
@@ -301,6 +238,9 @@ pub enum SerializationError {
 pub struct ValidatorDB {
     /// The embedded redb database
     database: Database,
+    /// In-memory store for pending validation tasks, ordered by block number.
+    /// Key: (block_number, block_hash). Data is moved out when a worker claims a task.
+    pending_blocks: Mutex<BTreeMap<(u64, [u8; 32]), (Block<Transaction>, SaltWitness, MptWitness)>>,
 }
 
 type Result<T, E = ValidationDbError> = std::result::Result<T, E>;
@@ -323,11 +263,6 @@ impl ValidatorDB {
             // ensures all required tables exist but does not overwrite existing data.
             let _canonical_chain = write_txn.open_table(CANONICAL_CHAIN)?;
             let _remote_chain = write_txn.open_table(REMOTE_CHAIN)?;
-            let _task_list = write_txn.open_table(TASK_LIST)?;
-            let _ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
-            let _block_data = write_txn.open_table(BLOCK_DATA)?;
-            let _witnesses = write_txn.open_table(WITNESSES)?;
-            let _mpt_witnesses = write_txn.open_table(MPT_WITNESSES)?;
             let _validation_results = write_txn.open_table(VALIDATION_RESULTS)?;
             let _block_records = write_txn.open_table(BLOCK_RECORDS)?;
             let _contracts = write_txn.open_table(CONTRACTS)?;
@@ -335,7 +270,10 @@ impl ValidatorDB {
         }
         write_txn.commit()?;
 
-        Ok(Self { database })
+        Ok(Self {
+            database,
+            pending_blocks: Mutex::new(BTreeMap::new()),
+        })
     }
 
     /// Queues blocks for validation by workers.
@@ -344,48 +282,38 @@ impl ValidatorDB {
     /// for validation workers to process.
     ///
     /// # Arguments
-    /// * `tasks` - A slice of tuples, each containing:
+    /// * `tasks` - A Vec of tuples, each containing:
     ///   - `Block<Transaction>` - The complete block data including header and transactions
     ///   - `SaltWitness` - The SALT-based execution witness required for stateless validation
     ///   - `MptWitness` - The MPT-based witness required for withdrawal validation
     pub fn add_validation_tasks(
         &self,
-        tasks: &[(Block<Transaction>, SaltWitness, MptWitness)],
+        tasks: Vec<(Block<Transaction>, SaltWitness, MptWitness)>,
     ) -> ValidationDbResult<()> {
         if tasks.is_empty() {
             return Ok(());
         }
 
-        let tasks = tasks
-            .par_iter()
-            .map(|(block, salt_witness, mpt_witness)| {
-                Ok::<_, ValidationDbError>((
-                    block.header.number,
-                    block.header.hash.0,
-                    encode_block_to_vec(block)?,
-                    encode_to_vec(salt_witness)?,
-                    encode_to_vec(mpt_witness)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        // Collect keys for BLOCK_RECORDS before moving data into pending_blocks
+        let keys: Vec<(u64, [u8; 32])> = tasks
+            .iter()
+            .map(|(block, _, _)| (block.header.number, block.header.hash.0))
+            .collect();
 
+        // Insert into in-memory pending_blocks
+        {
+            let mut pending = self.pending_blocks.lock().unwrap();
+            for (block, salt_witness, mpt_witness) in tasks {
+                let key = (block.header.number, block.header.hash.0);
+                pending.insert(key, (block, salt_witness, mpt_witness));
+            }
+        }
+
+        // Write only BLOCK_RECORDS to redb
         let write_txn = self.database.begin_write()?;
         {
-            let mut task_list = write_txn.open_table(TASK_LIST)?;
-            let mut block_data = write_txn.open_table(BLOCK_DATA)?;
-            let mut witnesses = write_txn.open_table(WITNESSES)?;
-            let mut mpt_witnesses = write_txn.open_table(MPT_WITNESSES)?;
             let mut block_records = write_txn.open_table(BLOCK_RECORDS)?;
-
-            for (number, hash, block, salt_witness, mpt_witness) in tasks {
-                // Adds the block to the validation task queue (TASK_LIST)
-                task_list.insert((number, hash), ())?;
-                // Stores the complete block data for worker access (BLOCK_DATA)
-                block_data.insert(hash, block)?;
-                // ... and the witness data (WITNESSES and MPT_WITNESSES)
-                witnesses.insert(hash, salt_witness)?;
-                mpt_witnesses.insert(hash, mpt_witness)?;
-                // Records the block in the block registry (BLOCK_RECORDS)
+            for (number, hash) in keys {
                 block_records.insert((number, hash), ())?;
             }
         }
@@ -673,9 +601,8 @@ impl ValidatorDB {
     /// Records the completion of a validation task
     ///
     /// Called by workers when they finish validating a block. Stores the validation
-    /// result and marks the task as complete.
+    /// result.
     pub fn complete_validation(&self, result: ValidationResult) -> ValidationDbResult<()> {
-        let block_number = result.block_number;
         let block_hash = result.block_hash.0;
         let serialized_result = encode_to_vec(&result)?;
         let write_txn = self.database.begin_write()?;
@@ -683,10 +610,6 @@ impl ValidatorDB {
             // Store validation result
             let mut validation_results = write_txn.open_table(VALIDATION_RESULTS)?;
             validation_results.insert(block_hash, serialized_result)?;
-
-            // Remove from ongoing tasks
-            let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
-            ongoing_tasks.remove((block_number, block_hash))?;
         }
         write_txn.commit()?;
         Ok(())
@@ -701,128 +624,45 @@ impl ValidatorDB {
     /// # Behavior:
     /// - Returns tasks in ascending block number order (lowest first)
     /// - Skips tasks with block numbers ≤ current canonical chain tip (stale tasks)
-    /// - Stale tasks remain in TASK_LIST for potential reorg recovery
-    /// - Atomically moves task from TASK_LIST to ONGOING_TASKS
-    /// - Loads and deserializes the complete block data and witness
+    /// - Atomically removes the claimed task from the in-memory pending_blocks map
+    /// - Returns the owned data directly — no deserialization needed
     /// - Returns None if no suitable tasks are available
     ///
     /// # Workflow:
     /// After claiming a task, workers should validate the block and call
-    /// `complete_validation()` to record the result and mark the task finished.
-    /// If a worker crashes, use `recover_interrupted_tasks()` to recover incomplete work.
+    /// `complete_validation()` to record the result.
     ///
     /// # Returns:
-    /// - `Ok(Some((block, witness)))` - Next task with all required validation data
+    /// - `Ok(Some((block, witness, mpt_witness)))` - Next task with all required validation data
     /// - `Ok(None)` - No tasks available, worker should wait or exit
-    /// - `Err(...)` - Database error, serialization failure, or missing block/witness data
+    /// - `Err(...)` - Database error
     pub fn get_next_task(
         &self,
     ) -> ValidationDbResult<Option<(Block<Transaction>, SaltWitness, MptWitness)>> {
-        // Read phase: find the candidate task to claim and capture its key
-        let candidate_task = {
+        // Get canonical chain tip from redb
+        let range_start = {
             let read_txn = self.database.begin_read()?;
-            let task_list = read_txn.open_table(TASK_LIST)?;
             let canonical_chain = read_txn.open_table(CANONICAL_CHAIN)?;
 
-            let range_start = match canonical_chain.last()? {
+            match canonical_chain.last()? {
                 Some((canonical_key, _)) => {
                     let tip_block = canonical_key.value();
                     (tip_block + 1, [0u8; 32])
                 }
                 None => (0u64, [0u8; 32]),
-            };
-
-            task_list
-                .range(range_start..)?
-                .next()
-                .transpose()?
-                .map(|(task_key, _)| task_key.value())
-        };
-
-        let Some(task_key) = candidate_task else {
-            return Ok(None);
-        };
-
-        // Write phase: atomically claim the task with minimal operations
-        let claimed = {
-            let write_txn = self.database.begin_write()?;
-            let claimed = {
-                let mut task_list = write_txn.open_table(TASK_LIST)?;
-                let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
-
-                // Atomically move task from pending to ongoing
-                // If task was already claimed by another worker, remove returns None
-                if task_list.remove(task_key)?.is_some() {
-                    ongoing_tasks.insert(task_key, ())?;
-                    true
-                } else {
-                    false
-                }
-            };
-            write_txn.commit()?;
-            claimed
-        };
-
-        if !claimed {
-            // Another worker claimed this task between read and write phase
-            return Ok(None);
-        }
-
-        let (block_number, block_hash_bytes) = task_key;
-
-        // Read phase: load all data outside of write lock
-        let read_txn = self.database.begin_read()?;
-        let block_data = read_txn.open_table(BLOCK_DATA)?;
-        let witnesses = read_txn.open_table(WITNESSES)?;
-        let mpt_witnesses = read_txn.open_table(MPT_WITNESSES)?;
-
-        let block_hash = BlockHash::from(block_hash_bytes);
-        let load_result = (|| -> ValidationDbResult<_> {
-            let block = decode_block_from_slice(
-                &block_data
-                    .get(block_hash_bytes)?
-                    .ok_or(ValidationDbError::MissingData {
-                        kind: MissingDataKind::BlockData,
-                        block_hash,
-                    })?
-                    .value(),
-            );
-            let witness = decode_from_slice(
-                &witnesses
-                    .get(block_hash_bytes)?
-                    .ok_or(ValidationDbError::MissingData {
-                        kind: MissingDataKind::Witness,
-                        block_hash,
-                    })?
-                    .value(),
-            );
-            let mpt_witness = decode_from_slice(
-                &mpt_witnesses
-                    .get(block_hash_bytes)?
-                    .ok_or(ValidationDbError::MissingData {
-                        kind: MissingDataKind::MptWitness,
-                        block_hash,
-                    })?
-                    .value(),
-            );
-
-            Ok(Some((block, witness, mpt_witness)))
-        })();
-
-        match load_result {
-            Ok(task) => Ok(task),
-            Err(err) => {
-                // Error recovery: move task back to pending queue
-                let write_txn = self.database.begin_write()?;
-                {
-                    let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
-                    let mut task_list = write_txn.open_table(TASK_LIST)?;
-                    ongoing_tasks.remove((block_number, block_hash_bytes))?;
-                    task_list.insert((block_number, block_hash_bytes), ())?;
-                }
-                write_txn.commit()?;
-                Err(err)
             }
+        };
+
+        // Lock pending_blocks, find first entry above tip, and remove it
+        let mut pending = self.pending_blocks.lock().unwrap();
+        let key = pending
+            .range(range_start..)
+            .next()
+            .map(|(k, _)| *k);
+
+        match key {
+            Some(k) => Ok(pending.remove(&k)),
+            None => Ok(None),
         }
     }
 
@@ -955,41 +795,17 @@ impl ValidatorDB {
         {
             let mut canonical_chain = write_txn.open_table(CANONICAL_CHAIN)?;
             let mut block_records = write_txn.open_table(BLOCK_RECORDS)?;
-            let mut block_data = write_txn.open_table(BLOCK_DATA)?;
-            let mut witnesses = write_txn.open_table(WITNESSES)?;
-            let mut mpt_witnesses = write_txn.open_table(MPT_WITNESSES)?;
             let mut validation_results = write_txn.open_table(VALIDATION_RESULTS)?;
 
             for (block_number, block_hash) in keys_to_remove {
                 // Remove from all relevant tables
                 canonical_chain.remove(block_number)?;
                 block_records.remove((block_number, block_hash))?;
-                block_data.remove(block_hash)?;
-                witnesses.remove(block_hash)?;
-                mpt_witnesses.remove(block_hash)?;
                 validation_results.remove(block_hash)?;
             }
         }
         write_txn.commit()?;
         Ok(pruned_count)
-    }
-
-    /// Recovers tasks that were interrupted by a crash
-    ///
-    /// Moves any tasks that were being processed back to the queue so they can be
-    /// retried. Use this during startup to handle unfinished work from crashes.
-    pub fn recover_interrupted_tasks(&self) -> ValidationDbResult<()> {
-        let write_txn = self.database.begin_write()?;
-        {
-            let mut task_list = write_txn.open_table(TASK_LIST)?;
-            let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
-
-            while let Some((task, _)) = ongoing_tasks.pop_first()? {
-                task_list.insert(task.value(), ())?;
-            }
-        }
-        write_txn.commit()?;
-        Ok(())
     }
 
     /// Retrieves the block hash for a specific block number from the local view
@@ -1057,14 +873,3 @@ fn decode_from_slice<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {
     decoded
 }
 
-/// Helper method to serialize Block<Transaction> using JSON
-fn encode_block_to_vec(block: &Block<Transaction>) -> Result<Vec<u8>> {
-    let encoded = serde_json::to_vec(block).map_err(SerializationError::from)?;
-    Ok(encoded)
-}
-
-/// Helper method to deserialize Block<Transaction> using JSON
-fn decode_block_from_slice(bytes: &[u8]) -> Block<Transaction> {
-    serde_json::from_slice(bytes)
-        .expect("serialization of previously stored block data must succeed")
-}

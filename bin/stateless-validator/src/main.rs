@@ -228,6 +228,12 @@ struct CommandLineArgs {
     /// Port for Prometheus metrics HTTP endpoint.
     #[clap(long, env = "STATELESS_VALIDATOR_METRICS_PORT", default_value_t = metrics::DEFAULT_METRICS_PORT)]
     metrics_port: u16,
+
+    /// Optional directory path for reading witness files from disk instead of RPC.
+    /// When set, the validator reads `.w` files from this directory first,
+    /// falling back to RPC on failure.
+    #[clap(long, env = "STATELESS_VALIDATOR_WITNESS_DIR")]
+    witness_dir: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -257,6 +263,9 @@ async fn run() -> Result<()> {
     if let Some(ref genesis_file) = args.genesis_file {
         info!("[Main] Genesis file: {}", genesis_file);
     }
+    if let Some(ref witness_dir) = args.witness_dir {
+        info!("[Main] Witness directory: {}", witness_dir);
+    }
 
     // Initialize metrics if enabled
     if args.metrics_enabled {
@@ -269,7 +278,11 @@ async fn run() -> Result<()> {
 
     let work_dir = PathBuf::from(args.data_dir);
 
-    let client = Arc::new(RpcClient::new(&args.rpc_endpoint, &args.witness_endpoint)?);
+    let mut client = RpcClient::new(&args.rpc_endpoint, &args.witness_endpoint)?;
+    if let Some(ref witness_dir) = args.witness_dir {
+        client = client.with_witness_dir(PathBuf::from(witness_dir));
+    }
+    let client = Arc::new(client);
     let validator_db = Arc::new(ValidatorDB::new(work_dir.join(VALIDATOR_DB_FILENAME))?);
 
     // Load chain spec from file (first run) or database (subsequent runs)
@@ -365,12 +378,11 @@ async fn run() -> Result<()> {
 /// Chain synchronizer entry point - orchestrates the complete chain synchronization pipeline
 ///
 /// Implements a multi-phase startup process for stateless block validation:
-/// 1. **Task Recovery** - Recovers interrupted validation tasks from previous crashes
-/// 2. **Remote Chain Tracking** - Spawns background tracker to maintain block lookahead
-/// 3. **Validation Reporter** - Optionally spawns background task to report validation results to upstream node (when enabled)
-/// 4. **History Pruning** - Spawns background pruner to manage storage overhead
-/// 5. **Validation Workers** - Spawns configured number of parallel validation workers
-/// 6. **Main Sync Loop** - Continuously advances canonical chain as blocks are validated
+/// 1. **Remote Chain Tracking** - Spawns background tracker to maintain block lookahead
+/// 2. **Validation Reporter** - Optionally spawns background task to report validation results to upstream node (when enabled)
+/// 3. **History Pruning** - Spawns background pruner to manage storage overhead
+/// 4. **Validation Workers** - Spawns configured number of parallel validation workers
+/// 5. **Main Sync Loop** - Continuously advances canonical chain as blocks are validated
 ///
 /// Runs indefinitely unless a sync target is configured. Background components operate
 /// independently while the main thread advances the canonical chain.
@@ -383,7 +395,7 @@ async fn run() -> Result<()> {
 ///
 /// # Returns
 /// * `Ok(())` - When sync target is reached (if configured)
-/// * `Err(eyre::Error)` - On critical failures during task recovery
+/// * `Err(eyre::Error)` - On critical failures
 async fn chain_sync(
     client: Arc<RpcClient>,
     validator_db: Arc<ValidatorDB>,
@@ -395,14 +407,7 @@ async fn chain_sync(
         config.concurrent_workers
     );
 
-    // Step 1: Recover any interrupted tasks from previous crashes
-    info!("[Chain Sync] Recovering interrupted validation tasks from previous runs...");
-    validator_db
-        .recover_interrupted_tasks()
-        .map_err(|e| anyhow!("Failed to recover interrupted tasks: {}", e))?;
-    info!("[Chain Sync] Task recovery completed");
-
-    // Step 2: Spawn remote chain tracker
+    // Step 1: Spawn remote chain tracker
     info!("[Chain Sync] Starting remote chain tracker...");
     task::spawn(remote_chain_tracker(
         Arc::clone(&client),
@@ -410,7 +415,7 @@ async fn chain_sync(
         Arc::clone(&config),
     ));
 
-    // Step 3: Spawn validation reporter (optional, based on config)
+    // Step 2: Spawn validation reporter (optional, based on config)
     if config.report_validation_results {
         info!("[Chain Sync] Starting validation reporter...");
         task::spawn(validation_reporter(
@@ -422,13 +427,13 @@ async fn chain_sync(
         info!("[Chain Sync] Validation reporter disabled (validation reporting not enabled)");
     }
 
-    // Step 4: Spawn history pruner
+    // Step 3: Spawn history pruner
     task::spawn(history_pruner(
         Arc::clone(&validator_db),
         Arc::clone(&config),
     ));
 
-    // Step 5: Spawn validation workers as tokio tasks
+    // Step 4: Spawn validation workers as tokio tasks
     info!(
         "[Chain Sync] Spawning {} validation workers...",
         config.concurrent_workers
@@ -444,7 +449,7 @@ async fn chain_sync(
     }
     info!("[Chain Sync] All validation workers started");
 
-    // Step 6: Main chain synchronizer loop
+    // Step 5: Main chain synchronizer loop
     info!("[Chain Sync] Starting main synchronizer loop...");
 
     loop {
@@ -663,11 +668,13 @@ async fn remote_chain_tracker(
             .collect::<Vec<_>>();
 
             // Add successfully fetched headers to remote chain
-            validator_db.add_validation_tasks(&tasks)?;
-            validator_db.grow_remote_chain(tasks.iter().map(|(block, _, _)| &block.header))?;
+            let headers: Vec<_> = tasks.iter().map(|(block, _, _)| block.header.clone()).collect();
+            let tasks_len = tasks.len();
+            validator_db.add_validation_tasks(tasks)?;
+            validator_db.grow_remote_chain(headers.iter())?;
 
             // Encountered an DB/RPC error, wait a bit before polling again
-            if tasks.len() < blocks_to_fetch as usize {
+            if tasks_len < blocks_to_fetch as usize {
                 tokio::time::sleep(config.tracker_error_sleep).await;
             }
 
