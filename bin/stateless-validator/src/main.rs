@@ -116,6 +116,11 @@ struct CommandLineArgs {
     /// Logging configuration.
     #[command(flatten)]
     log: LogArgs,
+
+    /// Maximum number of concurrent witness RPC requests.
+    /// Limits in-flight witness fetches to avoid overwhelming the witness endpoint.
+    #[clap(long, env = "STATELESS_VALIDATOR_MAX_CONCURRENT_WITNESS_REQUESTS")]
+    max_concurrent_witness_requests: Option<usize>,
 }
 
 fn main() -> Result<()> {
@@ -144,6 +149,9 @@ async fn run(args: CommandLineArgs) -> Result<()> {
     if let Some(ref genesis_file) = args.genesis_file {
         info!("[Main] Genesis file: {}", genesis_file);
     }
+    if let Some(limit) = args.max_concurrent_witness_requests {
+        info!("[Main] Max concurrent witness requests: {}", limit);
+    }
 
     // Initialize metrics if enabled
     if args.metrics_enabled {
@@ -156,12 +164,16 @@ async fn run(args: CommandLineArgs) -> Result<()> {
 
     let work_dir = PathBuf::from(args.data_dir);
 
-    let rpc_config = RpcClientConfig::validator().with_metrics(Arc::new(metrics::ValidatorMetrics));
+    let mut rpc_config =
+        RpcClientConfig::validator().with_metrics(Arc::new(metrics::ValidatorMetrics));
+    if let Some(limit) = args.max_concurrent_witness_requests {
+        rpc_config = rpc_config.with_max_concurrent_witness_requests(limit);
+    }
     let client = Arc::new(RpcClient::new_with_config(
         &args.rpc_endpoint,
         &args.witness_endpoint,
         rpc_config,
-        None, // No Cloudflare fallback for validator
+        Some(&args.witness_endpoint), // No Cloudflare fallback for validator
         args.report_validation_endpoint.as_deref(),
     )?);
     let validator_db = Arc::new(ValidatorDB::new(work_dir.join(VALIDATOR_DB_FILENAME))?);

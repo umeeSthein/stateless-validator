@@ -15,6 +15,7 @@ use op_alloy_rpc_types::Transaction;
 use revm::state::Bytecode;
 use salt::SaltWitness;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::trace;
 
 use crate::{executor::verify_block_integrity, withdrawals::MptWitness};
@@ -98,6 +99,9 @@ pub struct RpcClientConfig {
     pub skip_block_verification: bool,
     /// Optional metrics callbacks for tracking RPC performance.
     pub metrics: Option<Arc<dyn RpcMetrics>>,
+    /// Maximum number of concurrent witness RPC requests.
+    /// When set, a semaphore limits in-flight `get_witness` / `get_witness_from_cloudflare` calls.
+    pub max_concurrent_witness_requests: Option<usize>,
 }
 
 impl std::fmt::Debug for RpcClientConfig {
@@ -105,6 +109,7 @@ impl std::fmt::Debug for RpcClientConfig {
         f.debug_struct("RpcClientConfig")
             .field("skip_block_verification", &self.skip_block_verification)
             .field("metrics", &self.metrics.is_some())
+            .field("max_concurrent_witness_requests", &self.max_concurrent_witness_requests)
             .finish()
     }
 }
@@ -112,17 +117,27 @@ impl std::fmt::Debug for RpcClientConfig {
 impl RpcClientConfig {
     /// Creates a config for validation mode (full verification).
     pub fn validator() -> Self {
-        Self { skip_block_verification: false, metrics: None }
+        Self {
+            skip_block_verification: false,
+            metrics: None,
+            max_concurrent_witness_requests: None,
+        }
     }
 
     /// Creates a config for trace/debug mode (skip verification).
     pub fn trace_server() -> Self {
-        Self { skip_block_verification: true, metrics: None }
+        Self { skip_block_verification: true, metrics: None, max_concurrent_witness_requests: None }
     }
 
     /// Sets the metrics callbacks.
     pub fn with_metrics(mut self, metrics: Arc<dyn RpcMetrics>) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Sets the maximum number of concurrent witness RPC requests.
+    pub fn with_max_concurrent_witness_requests(mut self, limit: usize) -> Self {
+        self.max_concurrent_witness_requests = Some(limit);
         self
     }
 }
@@ -150,6 +165,8 @@ pub struct RpcClient {
     report_provider: Option<RootProvider<Optimism>>,
     /// Configuration controlling verification behavior
     config: RpcClientConfig,
+    /// Optional semaphore to limit concurrent witness RPC requests.
+    witness_semaphore: Option<Arc<Semaphore>>,
 }
 
 impl RpcClient {
@@ -192,6 +209,9 @@ impl RpcClient {
             })
             .transpose()?;
 
+        let witness_semaphore =
+            config.max_concurrent_witness_requests.map(|limit| Arc::new(Semaphore::new(limit)));
+
         Ok(Self {
             data_provider: ProviderBuilder::<_, _, Optimism>::default()
                 .connect_http(data_api.parse().context("Failed to parse API URL")?),
@@ -200,6 +220,7 @@ impl RpcClient {
             cloudflare_witness_provider,
             report_provider,
             config,
+            witness_semaphore,
         })
     }
 
@@ -212,6 +233,15 @@ impl RpcClient {
     fn record_rpc(&self, method: RpcMethod, success: bool, duration_secs: Option<f64>) {
         if let Some(ref metrics) = self.config.metrics {
             metrics.on_rpc_complete(method, success, duration_secs);
+        }
+    }
+
+    /// Acquires a witness semaphore permit if a concurrency limit is configured.
+    async fn acquire_witness_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if let Some(ref sem) = self.witness_semaphore {
+            Some(sem.acquire().await.expect("witness semaphore closed unexpectedly"))
+        } else {
+            None
         }
     }
 
@@ -394,6 +424,7 @@ impl RpcClient {
 
     /// Gets execution witness data for a specific block.
     pub async fn get_witness(&self, number: u64, hash: B256) -> Result<(SaltWitness, MptWitness)> {
+        let _permit = self.acquire_witness_permit().await;
         let start = Instant::now();
         // Format as hex strings - witness endpoint expects two string parameters
         let block_number_hex = format!("0x{:x}", number);
@@ -460,6 +491,7 @@ impl RpcClient {
             .as_ref()
             .ok_or_else(|| eyre!("Cloudflare witness provider not configured"))?;
 
+        let _permit = self.acquire_witness_permit().await;
         let start = Instant::now();
         let keys = WitnessRequestKeys { block_number: U64::from(number), block_hash: hash };
         let result: Result<String> = provider
@@ -479,6 +511,9 @@ impl RpcClient {
         }
 
         let encoded = result?;
+
+        // Release the permit before CPU-bound decode work
+        drop(_permit);
 
         let decode_start = Instant::now();
         let (salt_witness, mpt_witness) =
@@ -673,5 +708,25 @@ mod tests {
         )
         .unwrap();
         assert!(client.skip_block_verification());
+    }
+
+    #[test]
+    fn test_witness_semaphore_created_when_configured() {
+        let config = RpcClientConfig::validator().with_max_concurrent_witness_requests(10);
+        let client = RpcClient::new_with_config(
+            "http://localhost:8545",
+            "http://localhost:8546",
+            config,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(client.witness_semaphore.is_some());
+    }
+
+    #[test]
+    fn test_witness_semaphore_none_when_not_configured() {
+        let client = RpcClient::new("http://localhost:8545", "http://localhost:8546").unwrap();
+        assert!(client.witness_semaphore.is_none());
     }
 }

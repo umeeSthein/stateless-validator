@@ -293,7 +293,7 @@ pub async fn fetch_blocks_batch(
             async move {
                 let block_hash = client.get_block_hash(block_number).await?;
                 let (salt_witness, mpt_witness) =
-                    client.get_witness(block_number, block_hash).await?;
+                    client.get_witness_from_cloudflare(block_number, block_hash).await?;
                 let block = client.get_block(BlockId::Number(block_number.into()), true).await?;
 
                 Ok::<(Block<Transaction>, SaltWitness, MptWitness), eyre::Error>((

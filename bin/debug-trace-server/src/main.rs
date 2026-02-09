@@ -156,6 +156,11 @@ struct Args {
     /// Logging configuration.
     #[command(flatten)]
     log: LogArgs,
+
+    /// Maximum number of concurrent witness RPC requests.
+    /// Limits in-flight witness fetches to avoid overwhelming the witness endpoint.
+    #[clap(long, env = "DEBUG_TRACE_SERVER_MAX_CONCURRENT_WITNESS_REQUESTS")]
+    max_concurrent_witness_requests: Option<usize>,
 }
 
 /// Database filename for the validator's local storage.
@@ -207,10 +212,14 @@ async fn main() -> Result<()> {
     }
 
     // Initialize components
+    let mut rpc_config = RpcClientConfig::trace_server();
+    if let Some(limit) = args.max_concurrent_witness_requests {
+        rpc_config = rpc_config.with_max_concurrent_witness_requests(limit);
+    }
     let rpc_client = Arc::new(RpcClient::new_with_config(
         &args.rpc_endpoint,
         &args.witness_endpoint,
-        RpcClientConfig::trace_server(),
+        rpc_config,
         args.cloudflare_witness_endpoint.as_deref(),
         None,
     )?);
