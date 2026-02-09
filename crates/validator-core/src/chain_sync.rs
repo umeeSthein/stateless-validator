@@ -236,6 +236,13 @@ pub async fn fetch_blocks_batch(
     // Stop if we already have sufficient lookahead (only for validation mode)
     // In auto-advance mode, we always want to fetch more blocks
     if !config.auto_advance_local_tip && gap >= config.tracker_lookahead_blocks {
+        debug!(
+            local_tip = local_tip.0,
+            remote_tip = remote_tip.0,
+            gap = gap,
+            lookahead = config.tracker_lookahead_blocks,
+            "Sufficient lookahead, waiting for validation workers to advance local tip"
+        );
         return Ok(FetchResult {
             blocks_fetched: 0,
             should_wait: true,

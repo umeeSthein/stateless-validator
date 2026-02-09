@@ -68,6 +68,7 @@ use std::{collections::HashMap, fmt};
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber};
 use alloy_rpc_types_eth::{Block, Header};
+use tracing::debug;
 use op_alloy_rpc_types::Transaction;
 use rayon::prelude::*;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -555,6 +556,7 @@ impl ValidatorDB {
 
             // Get first block from remote chain
             let Some(first_entry) = remote_chain.first()? else {
+                debug!("grow_local_chain: no blocks in remote chain");
                 return Ok(false);
             };
             let block_number = first_entry.0.value();
@@ -562,6 +564,18 @@ impl ValidatorDB {
 
             // Check if validation result exists
             let Some(serialized) = validation_results.get(block_hash_bytes)? else {
+                // Check task status for better diagnostics
+                let task_list = read_txn.open_table(TASK_LIST)?;
+                let ongoing_tasks = read_txn.open_table(ONGOING_TASKS)?;
+                let in_task_list = task_list.get((block_number, block_hash_bytes))?.is_some();
+                let in_ongoing = ongoing_tasks.get((block_number, block_hash_bytes))?.is_some();
+                debug!(
+                    block_number = block_number,
+                    block_hash = %BlockHash::from(block_hash_bytes),
+                    in_task_list = in_task_list,
+                    in_ongoing = in_ongoing,
+                    "grow_local_chain: waiting for validation result"
+                );
                 return Ok(false);
             };
             let result: ValidationResult = decode_from_slice(&serialized.value());
