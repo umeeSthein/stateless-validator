@@ -72,7 +72,7 @@ http-body = "1"
 revm = { version = "27.1.0", default-features = false }
 revm-inspectors = { version = "0.27.1", features = ["std", "js-tracer"] }
 rustc-hash = "2.0"
-salt = { git = "https://github.com/megaeth-labs/salt.git", rev = "v1.0.1" }
+salt = { git = "https://github.com/megaeth-labs/salt.git", rev = "e7bbc7cb7c2e1b994bde2944ea92e1215010969c" }
 serde = { version = "1.0", default-features = false }
 serde_json = "1.0"
 thiserror = "2.0.16"
