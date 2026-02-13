@@ -460,7 +460,17 @@ where
                 }
 
                 if result.had_error {
-                    tokio::time::sleep(config.tracker_error_sleep).await;
+                    // Exponential backoff based on max consecutive error count
+                    // Caps at 2^5 = 32x base sleep (32s with default 1s base)
+                    let max_errors = block_error_counts.values().copied().max().unwrap_or(1);
+                    let shift = (max_errors.saturating_sub(1) as u32).min(5);
+                    let backoff = config.tracker_error_sleep * (1u32 << shift);
+                    debug!(
+                        max_errors = max_errors,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "Backing off after fetch error"
+                    );
+                    tokio::time::sleep(backoff).await;
                 } else if result.should_wait || result.blocks_fetched == 0 {
                     tokio::time::sleep(config.tracker_poll_interval).await;
                 }
