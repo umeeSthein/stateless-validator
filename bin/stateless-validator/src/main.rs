@@ -163,7 +163,7 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         rpc_config,
         args.report_validation_endpoint.as_deref(),
     )?);
-    let validator_db = Arc::new(ValidatorDB::new(work_dir.join(VALIDATOR_DB_FILENAME))?);
+    let validator_db = Arc::new(ValidatorDB::new_with_pending(work_dir.join(VALIDATOR_DB_FILENAME))?);
 
     // Load chain spec from file (first run) or database (subsequent runs)
     let chain_spec =
@@ -838,7 +838,7 @@ mod tests {
         // OS will clean it when test process ends.
         let temp_dir = tempfile::tempdir()
             .map_err(|e| anyhow!("Failed to create temporary directory: {e}"))?;
-        let validator_db = ValidatorDB::new(temp_dir.path().join(VALIDATOR_DB_FILENAME))?;
+        let validator_db = ValidatorDB::new_with_pending(temp_dir.path().join(VALIDATOR_DB_FILENAME))?;
         std::mem::forget(temp_dir);
 
         // Set the local chain tip to the first block in test data.
