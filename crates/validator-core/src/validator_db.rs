@@ -718,6 +718,12 @@ impl ValidatorDB {
             remote_chain.remove(block_number)?;
         }
         write_txn.commit()?;
+
+        // Clean up consumed validation result from in-memory storage
+        if let Some(pb) = &self.pending_blocks {
+            pb.results.write().unwrap().remove(&block_hash_bytes);
+        }
+
         Ok(true)
     }
 
