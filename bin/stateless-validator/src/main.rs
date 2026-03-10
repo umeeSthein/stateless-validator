@@ -9,6 +9,9 @@ use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, hex};
 use alloy_rpc_types_eth::BlockId;
 use clap::Parser;
+#[cfg(feature = "coverage")]
+use coverage::CoverageConfig;
+use coverage::CoverageState;
 use eyre::{Result, anyhow, ensure};
 use futures::future;
 use revm::{primitives::KECCAK_EMPTY, state::Bytecode};
@@ -24,6 +27,7 @@ use validator_core::{
     remote_chain_tracker,
 };
 
+mod coverage;
 mod metrics;
 
 /// Database filename for the validator.
@@ -112,6 +116,19 @@ struct CommandLineArgs {
     /// Port for Prometheus metrics HTTP endpoint.
     #[clap(long, env = "STATELESS_VALIDATOR_METRICS_PORT", default_value_t = metrics::DEFAULT_METRICS_PORT)]
     metrics_port: u16,
+
+    /// Enable per-block coverage capture mode.
+    /// Forces single validation worker and disables the validation reporter.
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE")]
+    coverage: bool,
+
+    /// Directory for per-block .profraw files (defaults to ./coverage_output).
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_DIR")]
+    coverage_dir: Option<String>,
+
+    /// Path to JSONL coverage manifest file (defaults to <coverage-dir>/manifest.jsonl).
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_MANIFEST")]
+    coverage_manifest: Option<String>,
 
     /// Logging configuration.
     #[command(flatten)]
@@ -210,9 +227,47 @@ async fn run(args: CommandLineArgs) -> Result<()> {
     }
 
     // Create chain sync configuration
+    let coverage_state = if args.coverage {
+        #[cfg(not(feature = "coverage"))]
+        return Err(anyhow!(
+            "--coverage requires the `coverage` feature. Rebuild with: \
+             RUSTFLAGS=\"-C instrument-coverage\" cargo build --release --features coverage"
+        ));
+
+        #[cfg(feature = "coverage")]
+        {
+            let coverage_dir = args
+                .coverage_dir
+                .as_deref()
+                .unwrap_or("coverage_output");
+            let manifest_path = args
+                .coverage_manifest
+                .clone()
+                .unwrap_or_else(|| format!("{coverage_dir}/manifest.jsonl"));
+            Some(Arc::new(CoverageState::new(CoverageConfig {
+                coverage_dir: PathBuf::from(coverage_dir),
+                manifest_path: PathBuf::from(manifest_path),
+            })?))
+        }
+    } else {
+        None
+    };
+
+    let concurrent_workers = if args.coverage {
+        info!("[Main] Coverage mode: forcing concurrent_workers = 1");
+        1
+    } else {
+        num_cpus::get()
+    };
+
     let config = Arc::new(ChainSyncConfig {
-        concurrent_workers: num_cpus::get(),
-        report_validation_results: args.report_validation_endpoint.is_some(),
+        concurrent_workers,
+        report_validation_results: if args.coverage {
+            info!("[Main] Coverage mode: disabling validation reporter");
+            false
+        } else {
+            args.report_validation_endpoint.is_some()
+        },
         metrics_enabled: args.metrics_enabled,
         metrics_port: args.metrics_port,
         ..ChainSyncConfig::default()
@@ -223,7 +278,13 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         if config.report_validation_results { "enabled" } else { "disabled" }
     );
 
-    let validator_logic = chain_sync(client.clone(), validator_db.clone(), config, chain_spec);
+    let validator_logic = chain_sync(
+        client.clone(),
+        validator_db.clone(),
+        config,
+        chain_spec,
+        coverage_state,
+    );
 
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| anyhow!("Failed to register SIGTERM handler: {e}"))?;
@@ -271,6 +332,7 @@ async fn chain_sync(
     validator_db: Arc<ValidatorDB>,
     config: Arc<ChainSyncConfig>,
     chain_spec: Arc<ChainSpec>,
+    coverage: Option<Arc<CoverageState>>,
 ) -> Result<()> {
     info!("[Chain Sync] Starting with {} validation workers", config.concurrent_workers);
 
@@ -315,6 +377,7 @@ async fn chain_sync(
             Arc::clone(&validator_db),
             Arc::clone(&config),
             Arc::clone(&chain_spec),
+            coverage.clone(),
         ));
     }
     info!("[Chain Sync] All validation workers started");
@@ -418,10 +481,11 @@ async fn validation_worker(
     validator_db: Arc<ValidatorDB>,
     config: Arc<ChainSyncConfig>,
     chain_spec: Arc<ChainSpec>,
+    coverage: Option<Arc<CoverageState>>,
 ) -> Result<()> {
     info!("[Worker {}] Started", worker_id);
     loop {
-        match validate_one(worker_id, &client, &validator_db, chain_spec.clone()).await {
+        match validate_one(worker_id, &client, &validator_db, chain_spec.clone(), coverage.as_deref()).await {
             Ok(true) => {}
             Ok(false) => {
                 // No tasks available, wait before checking again
@@ -459,6 +523,7 @@ async fn validate_one(
     client: &RpcClient,
     validator_db: &ValidatorDB,
     chain_spec: Arc<ChainSpec>,
+    coverage: Option<&CoverageState>,
 ) -> Result<bool> {
     match validator_db.get_next_task()? {
         Some((block, witness, mpt_witness)) => {
@@ -513,8 +578,33 @@ async fn validate_one(
 
             // Validate in a blocking thread so async tasks (reporter, tracker, etc.) stay
             // responsive.
-            let validation_result = task::spawn_blocking(move || {
-                validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None)
+            let _capture_coverage = coverage.is_some();
+            let (validation_result, coverage_data) = task::spawn_blocking(move || {
+                #[cfg(feature = "coverage")]
+                if _capture_coverage {
+                    minicov::reset_coverage();
+                }
+                let result =
+                    validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None);
+                #[cfg(feature = "coverage")]
+                let cov_data = if _capture_coverage {
+                    let mut buf = Vec::new();
+                    // SAFETY: Coverage counters are process-global. In coverage mode we
+                    // force a single validation worker, so no concurrent validation
+                    // can race with the capture.
+                    match unsafe { minicov::capture_coverage(&mut buf) } {
+                        Ok(()) => Some(buf),
+                        Err(e) => {
+                            tracing::warn!("Failed to capture coverage: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "coverage"))]
+                let cov_data: Option<Vec<u8>> = None;
+                (result, cov_data)
             })
             .await
             .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
@@ -540,6 +630,24 @@ async fn validate_one(
                 }
             };
             metrics::on_worker_task_done(worker_id, success);
+
+            // Write coverage profile and manifest entry (on both success and failure)
+            if let (Some(cov_state), Some(cov_bytes)) = (coverage, coverage_data) {
+                let elapsed_ms = start.elapsed().as_millis() as u64;
+                if let Err(e) = cov_state.write_block_coverage(
+                    block_number,
+                    block_hash,
+                    success,
+                    tx_count,
+                    gas_used,
+                    elapsed_ms,
+                    &cov_bytes,
+                ) {
+                    warn!(
+                        "[Worker {worker_id}] Failed to write coverage for block {block_number}: {e}"
+                    );
+                }
+            }
 
             validator_db.complete_validation(ValidationResult {
                 pre_state_root,
@@ -1216,7 +1324,7 @@ mod tests {
             ..ChainSyncConfig::default()
         });
 
-        chain_sync(client.clone(), validator_db, config, chain_spec).await.unwrap();
+        chain_sync(client.clone(), validator_db, config, chain_spec, None).await.unwrap();
 
         handle.stop().unwrap();
         info!("Mock RPC server has been shut down.");

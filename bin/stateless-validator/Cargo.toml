@@ -24,6 +24,7 @@ eyre.workspace = true
 futures.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+minicov = { version = "0.3", optional = true }
 num_cpus.workspace = true
 
 # op
@@ -50,4 +51,5 @@ tracing-subscriber.workspace = true
 zstd.workspace = true
 
 [features]
+coverage = ["minicov"]
 test-bucket-resize = ["salt/test-bucket-resize", "validator-core/test-bucket-resize"]
