@@ -12,7 +12,7 @@ use std::{
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::{Block, BlockId};
 use eyre::{Result, anyhow};
-use futures::future;
+use futures::{StreamExt, stream::FuturesUnordered};
 use op_alloy_rpc_types::Transaction;
 use salt::SaltWitness;
 use tracing::{Instrument, debug, error, info, info_span, instrument, warn};
@@ -291,16 +291,25 @@ pub async fn fetch_blocks_batch(
         "Starting block fetch batch"
     );
 
-    // Fetch blocks in parallel
+    // Fetch blocks in parallel, streaming results to workers as they complete
     let fetch_start = Instant::now();
-    let tasks =
-        future::join_all((start_block..start_block + blocks_to_fetch).map(|block_number| {
+
+    // In auto_advance mode (debug-trace-server), use batch approach since there are no workers
+    // In validation mode (stateless-validator), stream blocks to workers individually
+    let use_streaming = !config.auto_advance_local_tip;
+
+    let mut futures: FuturesUnordered<_> =
+        (start_block..start_block + blocks_to_fetch).map(|block_number| {
             let client = client.clone();
             async move {
                 let block_hash = client.get_block_hash(block_number).await?;
-                let (salt_witness, mpt_witness) =
-                    client.get_witness(block_number, block_hash).await?;
-                let block = client.get_block(BlockId::Number(block_number.into()), true).await?;
+                // Fetch witness and block data concurrently
+                let (witness_result, block_result) = tokio::join!(
+                    client.get_witness(block_number, block_hash),
+                    client.get_block(BlockId::Number(block_number.into()), true)
+                );
+                let (salt_witness, mpt_witness) = witness_result?;
+                let block = block_result?;
 
                 Ok::<(Block<Transaction>, SaltWitness, MptWitness), eyre::Error>((
                     block,
@@ -309,37 +318,38 @@ pub async fn fetch_blocks_batch(
                 ))
             }
             .instrument(info_span!("fetch_block", block_number = block_number))
-        }))
-        .await
-        .into_iter()
-        .enumerate()
-        // Stop on first error to maintain block sequence contiguity
-        .take_while(|(i, result)| match result {
-            Ok(_) => {
-                block_error_counts.remove(&(start_block + *i as u64));
-                true
+        }).collect();
+
+    // Collect completed blocks: stream to workers (validation mode) or batch (auto-advance mode)
+    // Headers are tracked separately for grow_remote_chain (needs contiguous sorted sequence)
+    let mut completed_headers: Vec<alloy_rpc_types_eth::Header> = Vec::new();
+    let mut batch_data: Vec<(Block<Transaction>, SaltWitness, MptWitness)> = Vec::new();
+    let mut fetched_count = 0u64;
+
+    while let Some(result) = futures.next().await {
+        match result {
+            Ok((block, salt_witness, mpt_witness)) => {
+                let block_number = block.header.number;
+                block_error_counts.remove(&block_number);
+                fetched_count += 1;
+
+                if use_streaming {
+                    // Stream to workers immediately - no cloning needed
+                    completed_headers.push(block.header.clone());
+                    db.add_single_validation_task(block, salt_witness, mpt_witness)?;
+                } else {
+                    completed_headers.push(block.header.clone());
+                    batch_data.push((block, salt_witness, mpt_witness));
+                }
             }
             Err(e) => {
-                let block_number = start_block + *i as u64;
-                let count = block_error_counts.entry(block_number).or_insert(0);
-                *count += 1;
-
-                // Only log errors after repeated failures (witness delay is expected)
-                if *count > 5 {
-                    error!(
-                        block_number = block_number,
-                        attempt = *count,
-                        error = %e,
-                        "Block fetch error (repeated)"
-                    );
-                }
-                false
+                // We don't know which block failed from FuturesUnordered,
+                // so we can't track per-block error counts here. Log and continue.
+                error!(error = %e, "Block fetch error");
             }
-        })
-        .filter_map(|(_, result)| result.ok())
-        .collect::<Vec<_>>();
+        }
+    }
 
-    let fetched_count = tasks.len() as u64;
     let had_error = fetched_count < blocks_to_fetch;
     let fetch_elapsed = fetch_start.elapsed();
 
@@ -351,40 +361,48 @@ pub async fn fetch_blocks_batch(
         "Parallel fetch completed"
     );
 
-    // Store block data and witnesses
-    // In stateless-validator mode: add to validation task queue
-    // In debug-trace-server mode: only store data for trace RPCs (no validation)
+    // Store block data for auto-advance mode (debug-trace-server)
     let db_start = Instant::now();
     if config.auto_advance_local_tip {
-        // Convert SaltWitness to LightWitness for efficient storage
-        let light_tasks: Vec<_> = tasks
+        let light_tasks: Vec<_> = batch_data
             .iter()
             .map(|(block, salt_witness, _)| {
                 (block.clone(), crate::LightWitness::from(salt_witness.clone()))
             })
             .collect();
         db.store_block_data(&light_tasks)?;
-    } else {
-        db.add_validation_tasks(&tasks)?;
     }
     let add_tasks_elapsed = db_start.elapsed();
 
+    // Sort headers by block number for grow_remote_chain (requires contiguous sequence)
+    completed_headers.sort_by_key(|h| h.number);
+
+    // Apply contiguity filter: only keep the prefix of consecutive blocks starting from start_block
+    let contiguous_count = completed_headers
+        .iter()
+        .enumerate()
+        .take_while(|(i, h)| h.number == start_block + *i as u64)
+        .count();
+    completed_headers.truncate(contiguous_count);
+
     let grow_chain_start = Instant::now();
-    db.grow_remote_chain(tasks.iter().map(|(block, _, _)| &block.header))?;
+    db.grow_remote_chain(completed_headers.iter())?;
     let grow_chain_elapsed = grow_chain_start.elapsed();
 
     info!(
         add_tasks_ms = add_tasks_elapsed.as_millis() as u64,
         grow_chain_ms = grow_chain_elapsed.as_millis() as u64,
+        contiguous_blocks = contiguous_count,
         "DB operations completed"
     );
 
     // Auto-advance local tip if configured (for debug-trace-server mode)
     // This skips validation and trusts blocks from upstream RPC
-    if config.auto_advance_local_tip && fetched_count > 0 {
-        let new_local_tip = start_block + fetched_count - 1;
+    let contiguous_fetched = contiguous_count as u64;
+    if config.auto_advance_local_tip && contiguous_fetched > 0 {
+        let new_local_tip = start_block + contiguous_fetched - 1;
         let promote_start = Instant::now();
-        for _ in 0..fetched_count {
+        for _ in 0..contiguous_fetched {
             db.promote_remote_to_canonical()?;
         }
         let promote_elapsed = promote_start.elapsed();
@@ -395,13 +413,16 @@ pub async fn fetch_blocks_batch(
         // Calculate blocks per second using total batch time
         let total_elapsed = batch_start.elapsed();
         let total_ms = total_elapsed.as_millis() as f64;
-        let blocks_per_sec =
-            if total_ms > 0.0 { (fetched_count as f64 * 1000.0) / total_ms } else { 0.0 };
+        let blocks_per_sec = if total_ms > 0.0 {
+            (contiguous_fetched as f64 * 1000.0) / total_ms
+        } else {
+            0.0
+        };
 
         info!(
             db_start = earliest,
             db_end = new_local_tip,
-            synced_blocks = fetched_count,
+            synced_blocks = contiguous_fetched,
             total_ms = total_ms as u64,
             fetch_ms = fetch_elapsed.as_millis() as u64,
             db_write_ms = (add_tasks_elapsed.as_millis() + grow_chain_elapsed.as_millis()) as u64,

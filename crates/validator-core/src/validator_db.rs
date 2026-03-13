@@ -470,6 +470,30 @@ impl ValidatorDB {
         Ok(())
     }
 
+    /// Queues a single block for validation, taking owned data to avoid cloning.
+    ///
+    /// This is the streaming counterpart of `add_validation_tasks`. It adds one block
+    /// at a time, allowing the fetch pipeline to make blocks available to workers
+    /// as soon as they're fetched rather than waiting for an entire batch.
+    ///
+    /// Only supports the in-memory path (stateless-validator). Panics if called
+    /// on a redb-only instance.
+    pub fn add_single_validation_task(
+        &self,
+        block: Block<Transaction>,
+        salt_witness: SaltWitness,
+        mpt_witness: MptWitness,
+    ) -> ValidationDbResult<()> {
+        let pb = self
+            .pending_blocks
+            .as_ref()
+            .expect("add_single_validation_task requires in-memory pending blocks");
+        let key = (block.header.number, block.header.hash.0);
+        let mut pending = pb.pending.write().unwrap();
+        pending.insert(key, PendingBlockData { block, salt_witness, mpt_witness });
+        Ok(())
+    }
+
     /// Stores block data and witnesses without creating validation tasks.
     ///
     /// This is used by debug-trace-server to store block data for serving trace RPCs
