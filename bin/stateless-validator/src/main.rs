@@ -113,6 +113,12 @@ struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_METRICS_PORT", default_value_t = metrics::DEFAULT_METRICS_PORT)]
     metrics_port: u16,
 
+    /// Optional directory containing witness files on disk.
+    /// When set, the validator will try to load witness data from local files
+    /// before falling back to the witness RPC endpoint.
+    #[clap(long, env = "STATELESS_VALIDATOR_WITNESS_DIR")]
+    witness_dir: Option<String>,
+
     /// Logging configuration.
     #[command(flatten)]
     log: LogArgs,
@@ -156,7 +162,9 @@ async fn run(args: CommandLineArgs) -> Result<()> {
 
     let work_dir = PathBuf::from(args.data_dir);
 
-    let rpc_config = RpcClientConfig::validator().with_metrics(Arc::new(metrics::ValidatorMetrics));
+    let rpc_config = RpcClientConfig::validator()
+        .with_metrics(Arc::new(metrics::ValidatorMetrics))
+        .with_witness_dir(args.witness_dir.map(PathBuf::from));
     let client = Arc::new(RpcClient::new_with_config(
         &args.rpc_endpoint,
         &args.witness_endpoint,
