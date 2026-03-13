@@ -82,7 +82,8 @@ struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_DATA_DIR")]
     data_dir: String,
 
-    /// The URL of the Ethereum JSON-RPC API endpoint for fetching blockchain data.
+    /// Comma-separated URL(s) of Ethereum JSON-RPC endpoint(s) for fetching blockchain data.
+    /// Multiple endpoints enable round-robin load balancing (e.g. "http://node1:8545,http://node2:8545").
     #[clap(long, env = "STATELESS_VALIDATOR_RPC_ENDPOINT")]
     rpc_endpoint: String,
 

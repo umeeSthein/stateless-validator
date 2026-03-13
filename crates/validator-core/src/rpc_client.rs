@@ -2,7 +2,15 @@
 //!
 //! Provides methods to fetch blocks, witnesses, and contract bytecode from MegaETH nodes.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_primitives::{B256, Bytes, U64};
 use alloy_provider::{Provider, ProviderBuilder, RootProvider};
@@ -161,16 +169,32 @@ pub struct SetValidatedBlocksResponse {
 /// RPC client for MegaETH blockchain data.
 ///
 /// Fetches contract bytecode, blocks, and witness data during stateless validation.
-#[derive(Debug, Clone)]
+/// Supports multiple data RPC endpoints for load-balanced fetching.
+#[derive(Debug)]
 pub struct RpcClient {
-    /// Upstream MegaETH node providing blocks and contract bytecode.
-    pub data_provider: RootProvider<Optimism>,
+    /// Upstream MegaETH node(s) providing blocks and contract bytecode.
+    /// Multiple providers enable round-robin load balancing across RPC endpoints.
+    data_providers: Vec<RootProvider<Optimism>>,
+    /// Round-robin counter for selecting the next data provider.
+    next_provider: AtomicUsize,
     /// Witness provider for fetching SALT witness data.
     pub witness_provider: RootProvider,
     /// Optional dedicated provider for reporting validated blocks.
     report_provider: Option<RootProvider<Optimism>>,
     /// Configuration controlling verification behavior
     config: RpcClientConfig,
+}
+
+impl Clone for RpcClient {
+    fn clone(&self) -> Self {
+        Self {
+            data_providers: self.data_providers.clone(),
+            next_provider: AtomicUsize::new(self.next_provider.load(Ordering::Relaxed)),
+            witness_provider: self.witness_provider.clone(),
+            report_provider: self.report_provider.clone(),
+            config: self.config.clone(),
+        }
+    }
 }
 
 impl RpcClient {
@@ -186,10 +210,10 @@ impl RpcClient {
     /// Creates a new RPC client with custom configuration.
     ///
     /// # Arguments
-    /// * `data_api` - HTTP URL of the standard JSON-RPC endpoint for blocks and contract data
+    /// * `data_api` - Comma-separated HTTP URL(s) of JSON-RPC endpoint(s) for blocks and contract
+    ///   data. Multiple URLs enable round-robin load balancing.
     /// * `witness_api` - HTTP URL of the witness RPC endpoint for SALT witness data
     /// * `config` - Configuration controlling verification and transport behavior
-    /// * `cloudflare_witness_api` - Optional HTTP URL of the Cloudflare witness endpoint
     /// * `report_api` - Optional HTTP URL of the endpoint for reporting validated blocks
     pub fn new_with_config(
         data_api: &str,
@@ -204,14 +228,37 @@ impl RpcClient {
             })
             .transpose()?;
 
+        // Parse comma-separated data API URLs for multi-endpoint load balancing
+        let data_providers: Vec<RootProvider<Optimism>> = data_api
+            .split(',')
+            .map(|url| url.trim())
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                Ok(ProviderBuilder::<_, _, Optimism>::default()
+                    .connect_http(url.parse().context(format!("Failed to parse API URL: {url}"))?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        ensure!(!data_providers.is_empty(), "At least one data API URL is required");
+
+        if data_providers.len() > 1 {
+            info!(endpoints = data_providers.len(), "RPC client initialized with multiple data endpoints");
+        }
+
         Ok(Self {
-            data_provider: ProviderBuilder::<_, _, Optimism>::default()
-                .connect_http(data_api.parse().context("Failed to parse API URL")?),
+            data_providers,
+            next_provider: AtomicUsize::new(0),
             witness_provider: ProviderBuilder::default()
                 .connect_http(witness_api.parse().context("Failed to parse API URL")?),
             report_provider,
             config,
         })
+    }
+
+    /// Returns the next data provider using round-robin selection.
+    fn data_provider(&self) -> &RootProvider<Optimism> {
+        let idx = self.next_provider.fetch_add(1, Ordering::Relaxed) % self.data_providers.len();
+        &self.data_providers[idx]
     }
 
     /// Returns whether block verification is skipped.
@@ -230,7 +277,7 @@ impl RpcClient {
     pub async fn get_code(&self, hash: B256) -> Result<Bytes> {
         let start = Instant::now();
         let result = self
-            .data_provider
+            .data_provider()
             .client()
             .request("eth_getCodeByHash", (hash,))
             .await
@@ -278,9 +325,9 @@ impl RpcClient {
         full_txs: bool,
     ) -> Result<Block<Transaction>> {
         let block = if full_txs {
-            self.data_provider.get_block(block_id).full().await?
+            self.data_provider().get_block(block_id).full().await?
         } else {
-            self.data_provider.get_block(block_id).await?
+            self.data_provider().get_block(block_id).await?
         };
 
         let block = block.ok_or_else(|| eyre!("Block {:?} not found", block_id))?;
@@ -312,7 +359,7 @@ impl RpcClient {
     /// Gets the current latest block number from the blockchain.
     pub async fn get_latest_block_number(&self) -> Result<u64> {
         let result =
-            self.data_provider.get_block_number().await.context("Failed to get block number");
+            self.data_provider().get_block_number().await.context("Failed to get block number");
         self.record_rpc(RpcMethod::EthBlockNumber, result.is_ok(), None);
         if let Err(ref e) = result {
             trace!(error = %e, "eth_blockNumber failed");
@@ -335,13 +382,13 @@ impl RpcClient {
         let start = Instant::now();
         let result = match block_id {
             BlockId::Hash(hash) => self
-                .data_provider
+                .data_provider()
                 .client()
                 .request::<_, Header>("eth_getHeaderByHash", (hash.block_hash,))
                 .await
                 .map_err(|e| eyre!("eth_getHeaderByHash for {} failed: {e}", hash.block_hash)),
             BlockId::Number(tag) => self
-                .data_provider
+                .data_provider()
                 .client()
                 .request::<_, Header>("eth_getHeaderByNumber", (tag,))
                 .await
@@ -567,7 +614,7 @@ impl RpcClient {
         tx_hash: B256,
     ) -> Result<Option<(Transaction, B256)>> {
         let tx = self
-            .data_provider
+            .data_provider()
             .get_transaction_by_hash(tx_hash)
             .await
             .map_err(|e| {
