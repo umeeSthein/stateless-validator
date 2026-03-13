@@ -135,9 +135,11 @@ impl std::fmt::Debug for RpcClientConfig {
 }
 
 impl RpcClientConfig {
-    /// Creates a config for validation mode (full verification).
+    /// Creates a config for validation mode.
+    /// Block integrity (ECDSA recovery, trie root) is skipped here because
+    /// `validate_block` already verifies correctness during execution.
     pub fn validator() -> Self {
-        Self { skip_block_verification: false, metrics: None, witness_dir: None }
+        Self { skip_block_verification: true, metrics: None, witness_dir: None }
     }
 
     /// Creates a config for trace/debug mode (skip verification).
