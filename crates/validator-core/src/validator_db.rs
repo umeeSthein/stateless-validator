@@ -939,19 +939,11 @@ impl ValidatorDB {
     ) -> ValidationDbResult<Option<(Block<Transaction>, SaltWitness, MptWitness)>> {
         // In-memory path: find and remove first entry above canonical tip
         if let Some(pb) = &self.pending_blocks {
-            let range_start = {
-                let read_txn = self.database.begin_read()?;
-                let canonical_chain = read_txn.open_table(CANONICAL_CHAIN)?;
-                match canonical_chain.last()? {
-                    Some((canonical_key, _)) => (canonical_key.value() + 1, [0u8; 32]),
-                    None => (0u64, [0u8; 32]),
-                }
-            };
-
             let mut pending = pb.pending.write().unwrap();
-            // Find the first key >= range_start
-            let key = pending.range(range_start..).next().map(|(k, _)| *k);
-            if let Some(key) = key {
+            // BTreeMap is sorted by (block_number, hash); pop the lowest block.
+            // Entries are removed on take, so first_key is always the next to validate.
+            // Ordering for canonical chain growth is enforced by grow_local_chain().
+            if let Some(key) = pending.keys().next().copied() {
                 let data = pending.remove(&key).unwrap();
                 return Ok(Some((data.block, data.salt_witness, data.mpt_witness)));
             }
