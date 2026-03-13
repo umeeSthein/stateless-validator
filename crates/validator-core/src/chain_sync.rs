@@ -60,7 +60,7 @@ pub struct ChainSyncConfig {
 impl Default for ChainSyncConfig {
     fn default() -> Self {
         Self {
-            concurrent_workers: num_cpus::get(),
+            concurrent_workers: num_cpus::get().min(16),
             sync_poll_interval: Duration::from_secs(1),
             sync_target: None,
             tracker_lookahead_blocks: 80,
