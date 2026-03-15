@@ -63,7 +63,7 @@ impl Default for ChainSyncConfig {
             concurrent_workers: num_cpus::get().min(16),
             sync_poll_interval: Duration::from_secs(1),
             sync_target: None,
-            tracker_lookahead_blocks: 80,
+            tracker_lookahead_blocks: 10,
             tracker_poll_interval: Duration::from_millis(100),
             pruner_interval: Duration::from_secs(300),
             pruner_blocks_to_keep: 1000,
