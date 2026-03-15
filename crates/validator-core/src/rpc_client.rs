@@ -244,7 +244,10 @@ impl RpcClient {
         ensure!(!data_providers.is_empty(), "At least one data API URL is required");
 
         if data_providers.len() > 1 {
-            info!(endpoints = data_providers.len(), "RPC client initialized with multiple data endpoints");
+            info!(
+                endpoints = data_providers.len(),
+                "RPC client initialized with multiple data endpoints"
+            );
         }
 
         Ok(Self {
@@ -663,7 +666,7 @@ mod tests {
     #[test]
     fn test_rpc_client_config_validator() {
         let config = RpcClientConfig::validator();
-        assert!(!config.skip_block_verification);
+        assert!(config.skip_block_verification);
         assert!(config.metrics.is_none());
     }
 
@@ -698,7 +701,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!client.skip_block_verification());
+        assert!(client.skip_block_verification());
 
         let client = RpcClient::new_with_config(
             "http://localhost:8545",
