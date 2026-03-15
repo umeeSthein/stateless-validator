@@ -49,6 +49,7 @@ impl CoverageState {
     }
 
     /// Write a single block's coverage profile and append a manifest entry.
+    #[allow(clippy::too_many_arguments)]
     pub fn write_block_coverage(
         &self,
         block_number: BlockNumber,

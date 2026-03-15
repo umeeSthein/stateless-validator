@@ -63,7 +63,11 @@
 //! - `add_contract_codes()` - Cache contract bytecodes needed during validation in batch
 //! - `get_contract_codes()` - Retrieve cached contract bytecodes by code hashes in batch
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::RwLock,
+};
 
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, BlockHash, BlockNumber};
@@ -299,6 +303,26 @@ pub enum SerializationError {
     Json(#[from] serde_json::Error),
 }
 
+/// Block data stored in-memory for pending validation tasks.
+struct PendingBlockData {
+    block: Block<Transaction>,
+    salt_witness: SaltWitness,
+    mpt_witness: MptWitness,
+}
+
+/// In-memory storage for pending blocks and validation results.
+///
+/// Used by the stateless-validator to avoid redb write/delete overhead for
+/// transient data (block data, witnesses, task queues, results). Data can
+/// always be re-fetched from RPC if the process restarts.
+struct PendingBlocks {
+    /// Pending block data, keyed by (BlockNumber, BlockHash).
+    /// BTreeMap ordering gives us lowest-block-first iteration for get_next_task.
+    pending: RwLock<BTreeMap<(BlockNumber, [u8; 32]), PendingBlockData>>,
+    /// Validation results, keyed by BlockHash.
+    results: RwLock<BTreeMap<[u8; 32], ValidationResult>>,
+}
+
 /// ValidatorDB - The central workspace for coordination between components
 ///
 /// Provides the database interface according to the design document for:
@@ -307,6 +331,11 @@ pub enum SerializationError {
 pub struct ValidatorDB {
     /// The embedded redb database
     database: Database,
+    /// Optional in-memory storage for pending blocks (used by stateless-validator).
+    /// When `Some`, block data, witnesses, task queues, and validation results are
+    /// stored in-memory instead of redb. When `None` (debug-trace-server), all data
+    /// goes through redb.
+    pending_blocks: Option<PendingBlocks>,
 }
 
 type Result<T, E = ValidationDbError> = std::result::Result<T, E>;
@@ -341,7 +370,35 @@ impl ValidatorDB {
         }
         write_txn.commit()?;
 
-        Ok(Self { database })
+        Ok(Self { database, pending_blocks: None })
+    }
+
+    /// Create a new ValidatorDB with in-memory pending block storage.
+    ///
+    /// Used by the stateless-validator binary. Block data, witnesses, task queues,
+    /// and validation results are stored in-memory instead of redb, eliminating
+    /// the write/delete overhead that causes lag during mainnet stress test replay.
+    /// Metadata tables (CANONICAL_CHAIN, REMOTE_CHAIN, CONTRACTS, etc.) still use redb.
+    pub fn new_with_pending(db_path: impl AsRef<std::path::Path>) -> ValidationDbResult<Self> {
+        let database = Database::create(db_path)?;
+
+        // Initialize only the tables we still need in redb
+        let write_txn = database.begin_write()?;
+        {
+            let _canonical_chain = write_txn.open_table(CANONICAL_CHAIN)?;
+            let _remote_chain = write_txn.open_table(REMOTE_CHAIN)?;
+            let _contracts = write_txn.open_table(CONTRACTS)?;
+            let _anchor_block = write_txn.open_table(ANCHOR_BLOCK)?;
+        }
+        write_txn.commit()?;
+
+        Ok(Self {
+            database,
+            pending_blocks: Some(PendingBlocks {
+                pending: RwLock::new(BTreeMap::new()),
+                results: RwLock::new(BTreeMap::new()),
+            }),
+        })
     }
 
     /// Queues blocks for validation by workers.
@@ -362,6 +419,24 @@ impl ValidatorDB {
             return Ok(());
         }
 
+        // In-memory path: store block data directly in the BTreeMap
+        if let Some(pb) = &self.pending_blocks {
+            let mut pending = pb.pending.write().unwrap();
+            for (block, salt_witness, mpt_witness) in tasks {
+                let key = (block.header.number, block.header.hash.0);
+                pending.insert(
+                    key,
+                    PendingBlockData {
+                        block: block.clone(),
+                        salt_witness: salt_witness.clone(),
+                        mpt_witness: mpt_witness.clone(),
+                    },
+                );
+            }
+            return Ok(());
+        }
+
+        // redb path (debug-trace-server)
         let tasks = tasks
             .par_iter()
             .map(|(block, salt_witness, mpt_witness)| {
@@ -384,18 +459,38 @@ impl ValidatorDB {
             let mut block_records = write_txn.open_table(BLOCK_RECORDS)?;
 
             for (number, hash, block, salt_witness, mpt_witness) in tasks {
-                // Adds the block to the validation task queue (TASK_LIST)
                 task_list.insert((number, hash), ())?;
-                // Stores the complete block data for worker access (BLOCK_DATA)
                 block_data.insert(hash, block)?;
-                // ... and the witness data (WITNESSES and MPT_WITNESSES)
                 witnesses.insert(hash, salt_witness)?;
                 mpt_witnesses.insert(hash, mpt_witness)?;
-                // Records the block in the block registry (BLOCK_RECORDS)
                 block_records.insert((number, hash), ())?;
             }
         }
         write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Queues a single block for validation, taking owned data to avoid cloning.
+    ///
+    /// This is the streaming counterpart of `add_validation_tasks`. It adds one block
+    /// at a time, allowing the fetch pipeline to make blocks available to workers
+    /// as soon as they're fetched rather than waiting for an entire batch.
+    ///
+    /// Only supports the in-memory path (stateless-validator). Panics if called
+    /// on a redb-only instance.
+    pub fn add_single_validation_task(
+        &self,
+        block: Block<Transaction>,
+        salt_witness: SaltWitness,
+        mpt_witness: MptWitness,
+    ) -> ValidationDbResult<()> {
+        let pb = self
+            .pending_blocks
+            .as_ref()
+            .expect("add_single_validation_task requires in-memory pending blocks");
+        let key = (block.header.number, block.header.hash.0);
+        let mut pending = pb.pending.write().unwrap();
+        pending.insert(key, PendingBlockData { block, salt_witness, mpt_witness });
         Ok(())
     }
 
@@ -550,7 +645,6 @@ impl ValidatorDB {
         let validated_block = {
             let read_txn = self.database.begin_read()?;
             let remote_chain = read_txn.open_table(REMOTE_CHAIN)?;
-            let validation_results = read_txn.open_table(VALIDATION_RESULTS)?;
             let canonical_chain = read_txn.open_table(CANONICAL_CHAIN)?;
 
             // Get first block from remote chain
@@ -560,11 +654,20 @@ impl ValidatorDB {
             let block_number = first_entry.0.value();
             let block_hash_bytes = first_entry.1.value();
 
-            // Check if validation result exists
-            let Some(serialized) = validation_results.get(block_hash_bytes)? else {
-                return Ok(false);
+            // Check if validation result exists (in-memory or redb)
+            let result = if let Some(pb) = &self.pending_blocks {
+                let results = pb.results.read().unwrap();
+                match results.get(&block_hash_bytes) {
+                    Some(r) => r.clone(),
+                    None => return Ok(false),
+                }
+            } else {
+                let validation_results = read_txn.open_table(VALIDATION_RESULTS)?;
+                let Some(serialized) = validation_results.get(block_hash_bytes)? else {
+                    return Ok(false);
+                };
+                decode_from_slice(&serialized.value())
             };
-            let result: ValidationResult = decode_from_slice(&serialized.value());
 
             // Verify validation result matches the remote block
             if result.block_number != block_number || result.block_hash.0 != block_hash_bytes {
@@ -639,6 +742,12 @@ impl ValidatorDB {
             remote_chain.remove(block_number)?;
         }
         write_txn.commit()?;
+
+        // Clean up consumed validation result from in-memory storage
+        if let Some(pb) = &self.pending_blocks {
+            pb.results.write().unwrap().remove(&block_hash_bytes);
+        }
+
         Ok(true)
     }
 
@@ -779,16 +888,22 @@ impl ValidatorDB {
     /// Called by workers when they finish validating a block. Stores the validation
     /// result and marks the task as complete.
     pub fn complete_validation(&self, result: ValidationResult) -> ValidationDbResult<()> {
+        // In-memory path: store result directly
+        if let Some(pb) = &self.pending_blocks {
+            let block_hash = result.block_hash.0;
+            pb.results.write().unwrap().insert(block_hash, result);
+            return Ok(());
+        }
+
+        // redb path
         let block_number = result.block_number;
         let block_hash = result.block_hash.0;
         let serialized_result = encode_to_vec(&result)?;
         let write_txn = self.database.begin_write()?;
         {
-            // Store validation result
             let mut validation_results = write_txn.open_table(VALIDATION_RESULTS)?;
             validation_results.insert(block_hash, serialized_result)?;
 
-            // Remove from ongoing tasks
             let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
             ongoing_tasks.remove((block_number, block_hash))?;
         }
@@ -822,7 +937,20 @@ impl ValidatorDB {
     pub fn get_next_task(
         &self,
     ) -> ValidationDbResult<Option<(Block<Transaction>, SaltWitness, MptWitness)>> {
-        // Read phase: find the candidate task to claim and capture its key
+        // In-memory path: find and remove first entry above canonical tip
+        if let Some(pb) = &self.pending_blocks {
+            let mut pending = pb.pending.write().unwrap();
+            // BTreeMap is sorted by (block_number, hash); pop the lowest block.
+            // Entries are removed on take, so first_key is always the next to validate.
+            // Ordering for canonical chain growth is enforced by grow_local_chain().
+            if let Some(key) = pending.keys().next().copied() {
+                let data = pending.remove(&key).unwrap();
+                return Ok(Some((data.block, data.salt_witness, data.mpt_witness)));
+            }
+            return Ok(None);
+        }
+
+        // redb path: original implementation
         let candidate_task = {
             let read_txn = self.database.begin_read()?;
             let task_list = read_txn.open_table(TASK_LIST)?;
@@ -847,15 +975,12 @@ impl ValidatorDB {
             return Ok(None);
         };
 
-        // Write phase: atomically claim the task with minimal operations
         let claimed = {
             let write_txn = self.database.begin_write()?;
             let claimed = {
                 let mut task_list = write_txn.open_table(TASK_LIST)?;
                 let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
 
-                // Atomically move task from pending to ongoing
-                // If task was already claimed by another worker, remove returns None
                 if task_list.remove(task_key)?.is_some() {
                     ongoing_tasks.insert(task_key, ())?;
                     true
@@ -868,13 +993,11 @@ impl ValidatorDB {
         };
 
         if !claimed {
-            // Another worker claimed this task between read and write phase
             return Ok(None);
         }
 
         let (block_number, block_hash_bytes) = task_key;
 
-        // Read phase: load all data outside of write lock
         let read_txn = self.database.begin_read()?;
         let block_data = read_txn.open_table(BLOCK_DATA)?;
         let witnesses = read_txn.open_table(WITNESSES)?;
@@ -916,7 +1039,6 @@ impl ValidatorDB {
         match load_result {
             Ok(task) => Ok(task),
             Err(err) => {
-                // Error recovery: move task back to pending queue
                 let write_txn = self.database.begin_write()?;
                 {
                     let mut ongoing_tasks = write_txn.open_table(ONGOING_TASKS)?;
@@ -938,6 +1060,13 @@ impl ValidatorDB {
         &self,
         block_hash: BlockHash,
     ) -> ValidationDbResult<Option<ValidationResult>> {
+        // In-memory path
+        if let Some(pb) = &self.pending_blocks {
+            let results = pb.results.read().unwrap();
+            return Ok(results.get(&block_hash.0).cloned());
+        }
+
+        // redb path
         let read_txn = self.database.begin_read()?;
         let validation_results = read_txn.open_table(VALIDATION_RESULTS)?;
 
@@ -1046,10 +1175,35 @@ impl ValidatorDB {
     ///
     /// Returns the number of blocks that were actually pruned.
     pub fn prune_history(&self, before_block: BlockNumber) -> ValidationDbResult<u64> {
+        // In-memory path: only prune CANONICAL_CHAIN (no block data/witnesses/results in redb)
+        if self.pending_blocks.is_some() {
+            let mut pruned_count = 0u64;
+            let write_txn = self.database.begin_write()?;
+            {
+                let mut canonical_chain = write_txn.open_table(CANONICAL_CHAIN)?;
+                loop {
+                    let block_number = match canonical_chain.first()? {
+                        Some(entry) => {
+                            let n = entry.0.value();
+                            if n >= before_block {
+                                break;
+                            }
+                            n
+                        }
+                        None => break,
+                    };
+                    canonical_chain.remove(block_number)?;
+                    pruned_count += 1;
+                }
+            }
+            write_txn.commit()?;
+            return Ok(pruned_count);
+        }
+
+        // redb path
         let read_txn = self.database.begin_read()?;
         let block_records = read_txn.open_table(BLOCK_RECORDS)?;
 
-        // Collect keys to remove (blocks older than before_block)
         let keys_to_remove = block_records
             .range(..(before_block, [0u8; 32]))?
             .map(|result| result.map(|(key, _)| key.value()))
@@ -1066,7 +1220,6 @@ impl ValidatorDB {
             let mut validation_results = write_txn.open_table(VALIDATION_RESULTS)?;
 
             for (block_number, block_hash) in keys_to_remove {
-                // Remove from all relevant tables
                 canonical_chain.remove(block_number)?;
                 block_records.remove((block_number, block_hash))?;
                 block_data.remove(block_hash)?;
@@ -1076,7 +1229,6 @@ impl ValidatorDB {
             }
 
             // Clean up orphaned CANONICAL_CHAIN entries not tracked in BLOCK_RECORDS
-            // (e.g., anchor blocks inserted by reset_anchor_block)
             loop {
                 let block_number = match canonical_chain.first()? {
                     Some(entry) => {
@@ -1100,6 +1252,12 @@ impl ValidatorDB {
     /// Moves any tasks that were being processed back to the queue so they can be
     /// retried. Use this during startup to handle unfinished work from crashes.
     pub fn recover_interrupted_tasks(&self) -> ValidationDbResult<()> {
+        // In-memory path: no-op — if the process restarts, data is re-fetched from RPC
+        if self.pending_blocks.is_some() {
+            return Ok(());
+        }
+
+        // redb path
         let write_txn = self.database.begin_write()?;
         {
             let mut task_list = write_txn.open_table(TASK_LIST)?;

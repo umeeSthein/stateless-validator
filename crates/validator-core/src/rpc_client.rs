@@ -2,7 +2,15 @@
 //!
 //! Provides methods to fetch blocks, witnesses, and contract bytecode from MegaETH nodes.
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_primitives::{B256, Bytes, U64};
 use alloy_provider::{Provider, ProviderBuilder, RootProvider};
@@ -15,7 +23,7 @@ use op_alloy_rpc_types::Transaction;
 use revm::state::Bytecode;
 use salt::SaltWitness;
 use serde::{Deserialize, Serialize};
-use tracing::trace;
+use tracing::{info, trace};
 
 use crate::{executor::verify_block_integrity, withdrawals::MptWitness};
 
@@ -28,6 +36,19 @@ pub struct WitnessRequestKeys {
     pub block_number: U64,
     /// Block hash.
     pub block_hash: B256,
+}
+
+/// On-disk witness file content structure.
+///
+/// Compatible with the witness file format produced by the mega-reth witness generator.
+/// Files are stored as bincode-serialized data with the naming convention:
+/// `{block_number}.{block_hash}.w`
+#[derive(Deserialize)]
+struct WitnessFileContent {
+    _op_attributes_hash: B256,
+    _parent_hash: B256,
+    salt_witness: SaltWitness,
+    withdrawal_witness: MptWitness,
 }
 
 /// RPC method identifiers for metrics tracking.
@@ -98,6 +119,9 @@ pub struct RpcClientConfig {
     pub skip_block_verification: bool,
     /// Optional metrics callbacks for tracking RPC performance.
     pub metrics: Option<Arc<dyn RpcMetrics>>,
+    /// Optional directory containing witness files on disk.
+    /// When set, `get_witness` will try to load from file first before falling back to RPC.
+    pub witness_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for RpcClientConfig {
@@ -105,24 +129,33 @@ impl std::fmt::Debug for RpcClientConfig {
         f.debug_struct("RpcClientConfig")
             .field("skip_block_verification", &self.skip_block_verification)
             .field("metrics", &self.metrics.is_some())
+            .field("witness_dir", &self.witness_dir)
             .finish()
     }
 }
 
 impl RpcClientConfig {
-    /// Creates a config for validation mode (full verification).
+    /// Creates a config for validation mode.
+    /// Block integrity (ECDSA recovery, trie root) is skipped here because
+    /// `validate_block` already verifies correctness during execution.
     pub fn validator() -> Self {
-        Self { skip_block_verification: false, metrics: None }
+        Self { skip_block_verification: true, metrics: None, witness_dir: None }
     }
 
     /// Creates a config for trace/debug mode (skip verification).
     pub fn trace_server() -> Self {
-        Self { skip_block_verification: true, metrics: None }
+        Self { skip_block_verification: true, metrics: None, witness_dir: None }
     }
 
     /// Sets the metrics callbacks.
     pub fn with_metrics(mut self, metrics: Arc<dyn RpcMetrics>) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    /// Sets the witness file directory for local file loading.
+    pub fn with_witness_dir(mut self, witness_dir: Option<PathBuf>) -> Self {
+        self.witness_dir = witness_dir;
         self
     }
 }
@@ -138,16 +171,32 @@ pub struct SetValidatedBlocksResponse {
 /// RPC client for MegaETH blockchain data.
 ///
 /// Fetches contract bytecode, blocks, and witness data during stateless validation.
-#[derive(Debug, Clone)]
+/// Supports multiple data RPC endpoints for load-balanced fetching.
+#[derive(Debug)]
 pub struct RpcClient {
-    /// Upstream MegaETH node providing blocks and contract bytecode.
-    pub data_provider: RootProvider<Optimism>,
+    /// Upstream MegaETH node(s) providing blocks and contract bytecode.
+    /// Multiple providers enable round-robin load balancing across RPC endpoints.
+    data_providers: Vec<RootProvider<Optimism>>,
+    /// Round-robin counter for selecting the next data provider.
+    next_provider: AtomicUsize,
     /// Witness provider for fetching SALT witness data.
     pub witness_provider: RootProvider,
     /// Optional dedicated provider for reporting validated blocks.
     report_provider: Option<RootProvider<Optimism>>,
     /// Configuration controlling verification behavior
     config: RpcClientConfig,
+}
+
+impl Clone for RpcClient {
+    fn clone(&self) -> Self {
+        Self {
+            data_providers: self.data_providers.clone(),
+            next_provider: AtomicUsize::new(self.next_provider.load(Ordering::Relaxed)),
+            witness_provider: self.witness_provider.clone(),
+            report_provider: self.report_provider.clone(),
+            config: self.config.clone(),
+        }
+    }
 }
 
 impl RpcClient {
@@ -163,10 +212,10 @@ impl RpcClient {
     /// Creates a new RPC client with custom configuration.
     ///
     /// # Arguments
-    /// * `data_api` - HTTP URL of the standard JSON-RPC endpoint for blocks and contract data
+    /// * `data_api` - Comma-separated HTTP URL(s) of JSON-RPC endpoint(s) for blocks and contract
+    ///   data. Multiple URLs enable round-robin load balancing.
     /// * `witness_api` - HTTP URL of the witness RPC endpoint for SALT witness data
     /// * `config` - Configuration controlling verification and transport behavior
-    /// * `cloudflare_witness_api` - Optional HTTP URL of the Cloudflare witness endpoint
     /// * `report_api` - Optional HTTP URL of the endpoint for reporting validated blocks
     pub fn new_with_config(
         data_api: &str,
@@ -181,14 +230,40 @@ impl RpcClient {
             })
             .transpose()?;
 
+        // Parse comma-separated data API URLs for multi-endpoint load balancing
+        let data_providers: Vec<RootProvider<Optimism>> = data_api
+            .split(',')
+            .map(|url| url.trim())
+            .filter(|url| !url.is_empty())
+            .map(|url| {
+                Ok(ProviderBuilder::<_, _, Optimism>::default()
+                    .connect_http(url.parse().context(format!("Failed to parse API URL: {url}"))?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        ensure!(!data_providers.is_empty(), "At least one data API URL is required");
+
+        if data_providers.len() > 1 {
+            info!(
+                endpoints = data_providers.len(),
+                "RPC client initialized with multiple data endpoints"
+            );
+        }
+
         Ok(Self {
-            data_provider: ProviderBuilder::<_, _, Optimism>::default()
-                .connect_http(data_api.parse().context("Failed to parse API URL")?),
+            data_providers,
+            next_provider: AtomicUsize::new(0),
             witness_provider: ProviderBuilder::default()
                 .connect_http(witness_api.parse().context("Failed to parse API URL")?),
             report_provider,
             config,
         })
+    }
+
+    /// Returns the next data provider using round-robin selection.
+    fn data_provider(&self) -> &RootProvider<Optimism> {
+        let idx = self.next_provider.fetch_add(1, Ordering::Relaxed) % self.data_providers.len();
+        &self.data_providers[idx]
     }
 
     /// Returns whether block verification is skipped.
@@ -207,7 +282,7 @@ impl RpcClient {
     pub async fn get_code(&self, hash: B256) -> Result<Bytes> {
         let start = Instant::now();
         let result = self
-            .data_provider
+            .data_provider()
             .client()
             .request("eth_getCodeByHash", (hash,))
             .await
@@ -255,9 +330,9 @@ impl RpcClient {
         full_txs: bool,
     ) -> Result<Block<Transaction>> {
         let block = if full_txs {
-            self.data_provider.get_block(block_id).full().await?
+            self.data_provider().get_block(block_id).full().await?
         } else {
-            self.data_provider.get_block(block_id).await?
+            self.data_provider().get_block(block_id).await?
         };
 
         let block = block.ok_or_else(|| eyre!("Block {:?} not found", block_id))?;
@@ -289,7 +364,7 @@ impl RpcClient {
     /// Gets the current latest block number from the blockchain.
     pub async fn get_latest_block_number(&self) -> Result<u64> {
         let result =
-            self.data_provider.get_block_number().await.context("Failed to get block number");
+            self.data_provider().get_block_number().await.context("Failed to get block number");
         self.record_rpc(RpcMethod::EthBlockNumber, result.is_ok(), None);
         if let Err(ref e) = result {
             trace!(error = %e, "eth_blockNumber failed");
@@ -312,13 +387,13 @@ impl RpcClient {
         let start = Instant::now();
         let result = match block_id {
             BlockId::Hash(hash) => self
-                .data_provider
+                .data_provider()
                 .client()
                 .request::<_, Header>("eth_getHeaderByHash", (hash.block_hash,))
                 .await
                 .map_err(|e| eyre!("eth_getHeaderByHash for {} failed: {e}", hash.block_hash)),
             BlockId::Number(tag) => self
-                .data_provider
+                .data_provider()
                 .client()
                 .request::<_, Header>("eth_getHeaderByNumber", (tag,))
                 .await
@@ -381,7 +456,64 @@ impl RpcClient {
     }
 
     /// Gets execution witness data for a specific block.
+    ///
+    /// If a `witness_dir` is configured, tries to load the witness from a local file first.
+    /// Falls back to RPC if the file is not found or fails to load.
     pub async fn get_witness(&self, number: u64, hash: B256) -> Result<(SaltWitness, MptWitness)> {
+        // Try to load from file first if witness_dir is configured
+        if let Some(ref witness_dir) = self.config.witness_dir {
+            let dir = witness_dir.clone();
+            match tokio::task::spawn_blocking(move || -> Result<(SaltWitness, MptWitness)> {
+                let file_name = format!("{}.{}.w", number, hash);
+
+                // Try backup directory structure: backup/witness/{number >> 10}/{filename}
+                let backup_path = dir
+                    .join("backup")
+                    .join("witness")
+                    .join(format!("{}", number >> 10))
+                    .join(&file_name);
+                if backup_path.exists() {
+                    let data = std::fs::read(&backup_path)
+                        .context("Failed to read witness backup file")?;
+                    let (content, _): (WitnessFileContent, _) =
+                        bincode::serde::decode_from_slice(&data, bincode::config::legacy())
+                            .context("Failed to deserialize witness backup file")?;
+                    return Ok((content.salt_witness, content.withdrawal_witness));
+                }
+
+                Err(eyre!("Witness file not found for block {} hash {}", number, hash))
+            })
+            .await
+            .context("witness file load task panicked")?
+            {
+                Ok(witness) => {
+                    info!(
+                        block_number = number,
+                        %hash,
+                        "Loaded witness from file"
+                    );
+                    return Ok(witness);
+                }
+                Err(e) => {
+                    info!(
+                        block_number = number,
+                        %hash,
+                        error = %e,
+                        "Failed to load witness from file, falling back to RPC"
+                    );
+                }
+            }
+        }
+
+        self.get_witness_from_rpc(number, hash).await
+    }
+
+    /// Gets execution witness data via RPC.
+    async fn get_witness_from_rpc(
+        &self,
+        number: u64,
+        hash: B256,
+    ) -> Result<(SaltWitness, MptWitness)> {
         let start = Instant::now();
         let keys = WitnessRequestKeys { block_number: U64::from(number), block_hash: hash };
         let result: Result<String> = self
@@ -487,7 +619,7 @@ impl RpcClient {
         tx_hash: B256,
     ) -> Result<Option<(Transaction, B256)>> {
         let tx = self
-            .data_provider
+            .data_provider()
             .get_transaction_by_hash(tx_hash)
             .await
             .map_err(|e| {
@@ -534,7 +666,7 @@ mod tests {
     #[test]
     fn test_rpc_client_config_validator() {
         let config = RpcClientConfig::validator();
-        assert!(!config.skip_block_verification);
+        assert!(config.skip_block_verification);
         assert!(config.metrics.is_none());
     }
 
@@ -569,7 +701,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(!client.skip_block_verification());
+        assert!(client.skip_block_verification());
 
         let client = RpcClient::new_with_config(
             "http://localhost:8545",

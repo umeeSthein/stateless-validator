@@ -86,7 +86,8 @@ struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_DATA_DIR")]
     data_dir: String,
 
-    /// The URL of the Ethereum JSON-RPC API endpoint for fetching blockchain data.
+    /// Comma-separated URL(s) of Ethereum JSON-RPC endpoint(s) for fetching blockchain data.
+    /// Multiple endpoints enable round-robin load balancing (e.g. "http://node1:8545,http://node2:8545").
     #[clap(long, env = "STATELESS_VALIDATOR_RPC_ENDPOINT")]
     rpc_endpoint: String,
 
@@ -180,7 +181,8 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         rpc_config,
         args.report_validation_endpoint.as_deref(),
     )?);
-    let validator_db = Arc::new(ValidatorDB::new(work_dir.join(VALIDATOR_DB_FILENAME))?);
+    let validator_db =
+        Arc::new(ValidatorDB::new_with_pending(work_dir.join(VALIDATOR_DB_FILENAME))?);
 
     // Load chain spec from file (first run) or database (subsequent runs)
     let chain_spec =
@@ -236,10 +238,7 @@ async fn run(args: CommandLineArgs) -> Result<()> {
 
         #[cfg(feature = "coverage")]
         {
-            let coverage_dir = args
-                .coverage_dir
-                .as_deref()
-                .unwrap_or("coverage_output");
+            let coverage_dir = args.coverage_dir.as_deref().unwrap_or("coverage_output");
             let manifest_path = args
                 .coverage_manifest
                 .clone()
@@ -278,13 +277,8 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         if config.report_validation_results { "enabled" } else { "disabled" }
     );
 
-    let validator_logic = chain_sync(
-        client.clone(),
-        validator_db.clone(),
-        config,
-        chain_spec,
-        coverage_state,
-    );
+    let validator_logic =
+        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state);
 
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| anyhow!("Failed to register SIGTERM handler: {e}"))?;
@@ -485,7 +479,15 @@ async fn validation_worker(
 ) -> Result<()> {
     info!("[Worker {}] Started", worker_id);
     loop {
-        match validate_one(worker_id, &client, &validator_db, chain_spec.clone(), coverage.as_deref()).await {
+        match validate_one(
+            worker_id,
+            &client,
+            &validator_db,
+            chain_spec.clone(),
+            coverage.as_deref(),
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 // No tasks available, wait before checking again
@@ -525,8 +527,10 @@ async fn validate_one(
     chain_spec: Arc<ChainSpec>,
     coverage: Option<&CoverageState>,
 ) -> Result<bool> {
+    let t0 = Instant::now();
     match validator_db.get_next_task()? {
         Some((block, witness, mpt_witness)) => {
+            let t_task = t0.elapsed();
             let block_number = block.header.number;
             let tx_count = block.transactions.len() as u64;
             let gas_used = block.header.gas_used;
@@ -536,8 +540,10 @@ async fn validate_one(
 
             // Prepare the contract map to be used by validation
             let codehashes = extract_contract_codes(&witness);
+            let t_extract = start.elapsed();
 
             let (mut contracts, missing_contracts) = validator_db.get_contract_codes(codehashes)?;
+            let t_cache = start.elapsed();
 
             metrics::on_contract_cache_read(contracts.len() as u64, missing_contracts.len() as u64);
 
@@ -546,6 +552,7 @@ async fn validate_one(
                 missing_contracts.iter().map(|&hash| async move { client.get_code(hash).await }),
             )
             .await?;
+            let t_rpc = start.elapsed();
 
             // Validate all fetched bytecodes match expected hashes
             let new_bytecodes: Vec<_> = missing_contracts
@@ -565,7 +572,10 @@ async fn validate_one(
                 .collect::<Result<_>>()?;
 
             validator_db.add_contract_codes(&new_bytecodes)?;
+            let t_store = start.elapsed();
+            let missing_count = new_bytecodes.len();
             contracts.extend(new_bytecodes);
+            let cached_count = contracts.len() as u64;
 
             let pre_state_root = B256::from(witness.state_root()?);
             let post_state_root = block.header.state_root;
@@ -608,10 +618,25 @@ async fn validate_one(
             })
             .await
             .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
+            let t_validate = start.elapsed();
 
             let (success, error_message) = match &validation_result {
                 Ok(stats) => {
-                    info!("[Worker {worker_id}] Successfully validated block {block_number}");
+                    info!(
+                        "[Worker {worker_id}] Validated block {block_number} \
+                         get_task={t_task_ms}ms extract={t_extract_ms}ms cache={t_cache_ms}ms \
+                         rpc={t_rpc_ms}ms store={t_store_ms}ms validate={t_validate_ms}ms \
+                         total={t_total_ms}ms cached={cached} missing={missing} txs={tx_count}",
+                        t_task_ms = t_task.as_millis(),
+                        t_extract_ms = t_extract.as_millis(),
+                        t_cache_ms = (t_cache - t_extract).as_millis(),
+                        t_rpc_ms = (t_rpc - t_cache).as_millis(),
+                        t_store_ms = (t_store - t_rpc).as_millis(),
+                        t_validate_ms = (t_validate - t_store).as_millis(),
+                        t_total_ms = t_validate.as_millis(),
+                        cached = cached_count,
+                        missing = missing_count,
+                    );
                     metrics::on_validation_success(
                         start.elapsed().as_secs_f64(),
                         stats.witness_verification_time,
@@ -946,7 +971,8 @@ mod tests {
         // OS will clean it when test process ends.
         let temp_dir = tempfile::tempdir()
             .map_err(|e| anyhow!("Failed to create temporary directory: {e}"))?;
-        let validator_db = ValidatorDB::new(temp_dir.path().join(VALIDATOR_DB_FILENAME))?;
+        let validator_db =
+            ValidatorDB::new_with_pending(temp_dir.path().join(VALIDATOR_DB_FILENAME))?;
         std::mem::forget(temp_dir);
 
         // Set the local chain tip to the first block in test data.
