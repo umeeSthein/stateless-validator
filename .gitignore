@@ -7,3 +7,5 @@
 
 # database
 validator-data
+
+__pycache__/
