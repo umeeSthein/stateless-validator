@@ -1,0 +1,13 @@
+Greedy Set Cover — Minimal Block Selection
+============================================================
+
+Step   Block        New Lines    Cumulative %  
+--------------------------------------------
+1      6442520      2126         99.49         
+2      6441478      5            99.72         
+3      6441469      4            99.91         
+4      6441625      1            99.95         
+5      6441821      1            100.00        
+
+Total blocks selected: 5
+Final coverage: 100.00%
