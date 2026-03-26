@@ -79,5 +79,5 @@ def generate_html_report(llvm_cov, binary, merged_profdata, sources_regex, html_
         f"--output-dir={html_dir}",
     ]
     if sources_regex:
-        cmd.append(f"--sources-regex={sources_regex}")
+        cmd.append(f"--ignore-filename-regex=(?!.*{sources_regex})")
     subprocess.run(cmd, check=True, capture_output=True, text=True)

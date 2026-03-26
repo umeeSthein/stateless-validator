@@ -23,7 +23,8 @@ def export_coverage_json(llvm_cov, binary, profdata, sources_regex):
         f"--instr-profile={profdata}",
     ]
     if sources_regex:
-        cmd.append(f"--sources-regex={sources_regex}")
+        # Use --ignore-filename-regex with negative lookahead to keep only matching files
+        cmd.append(f"--ignore-filename-regex=(?!.*{sources_regex})")
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return json.loads(result.stdout)
 
