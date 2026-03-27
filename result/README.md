@@ -171,4 +171,8 @@ print(f'mega-evm files: {len(mega)}')
 for f in mega[:10]:                                                                                           
     print(f'  {f}')                                                                                           
 "  
+
+
+
+sudo python3 -m coverage_analyzer merge-covers --set-cover-files /home/blockchain/coverage/min_set/set_cover_blocks.txt --profdata-dirs /home/blockchain/coverage/min_set --binary /home/blockchain/coverage/stateless-validator-ff580e8e4d5a35fcf0be53877d3265706658f3e9 --llvm-profdata /home/ubuntu/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata --llvm-cov /home/ubuntu/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov --output-dir /home/blockchain/coverage/min_set/merged_results --workers 8 --html-report
 ```
