@@ -134,3 +134,31 @@ def process_single_block(llvm_profdata, llvm_cov, binary, sources_regex,
             profdata_path=profdata_path,
             error=str(e),
         )
+
+
+def process_block_from_profdata(llvm_cov, binary, sources_regex,
+                                block_number, profdata_path):
+    """Process a block from an existing .profdata file (no merge needed).
+
+    All exceptions are caught and stored in BlockCoverage.error.
+    """
+    try:
+        json_data = export_coverage_json(llvm_cov, binary, profdata_path, sources_regex)
+        covered_set, total_lines, covered_lines = parse_block_coverage(json_data)
+        pct = (covered_lines / total_lines * 100) if total_lines > 0 else 0.0
+        return BlockCoverage(
+            block_number=block_number,
+            block_hash="",
+            profdata_path=profdata_path,
+            total_lines=total_lines,
+            covered_lines=covered_lines,
+            coverage_pct=pct,
+            covered_set=covered_set,
+        )
+    except Exception as e:
+        return BlockCoverage(
+            block_number=block_number,
+            block_hash="",
+            profdata_path=profdata_path,
+            error=str(e),
+        )

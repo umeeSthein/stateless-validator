@@ -1,4 +1,8 @@
 from .cli import parse_args
-from .runner import run_analysis
+from .runner import run_analysis, run_merge_covers
 
-run_analysis(parse_args())
+args = parse_args()
+if args.command == "analyze":
+    run_analysis(args)
+elif args.command == "merge-covers":
+    run_merge_covers(args)
