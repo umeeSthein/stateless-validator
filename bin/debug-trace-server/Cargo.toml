@@ -19,7 +19,7 @@ alloy-rpc-types-trace.workspace = true
 clap.workspace = true
 
 # Concurrent map for single-flight
-dashmap = "5.5"
+dashmap.workspace = true
 
 # Error handling
 eyre.workspace = true

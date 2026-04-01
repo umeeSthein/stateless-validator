@@ -20,7 +20,8 @@ pub mod chain_spec;
 pub mod chain_sync;
 pub mod light_witness;
 pub use chain_sync::{
-    ChainSyncConfig, DEFAULT_METRICS_PORT, FetchResult, fetch_blocks_batch, remote_chain_tracker,
+    ChainSyncConfig, DEFAULT_METRICS_PORT, FetchResult, block_fetcher, chain_advancer,
+    fetch_blocks_batch, remote_chain_tracker,
 };
 pub use light_witness::{LightWitness, LightWitnessExecutor};
 pub mod database;
@@ -31,6 +32,10 @@ pub mod validator_db;
 pub use validator_db::{ValidationDbError, ValidationDbResult, ValidatorDB};
 pub mod data_types;
 pub use data_types::{PlainKey, PlainValue};
+pub mod memory_db;
+pub use memory_db::{
+    ChainTip, ContractCache, PersistentStore, ValidatedBlock, ValidationFailure, ValidationTask,
+};
 pub mod executor;
 pub use executor::{
     ValidationError, ValidationResult, ValidationStats, replay_block, validate_block,

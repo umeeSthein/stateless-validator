@@ -356,7 +356,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "auto_impl",
- "dashmap 6.1.0",
+ "dashmap",
  "either",
  "futures",
  "futures-utils-wasm",
@@ -1388,7 +1388,7 @@ dependencies = [
  "boa_string",
  "bytemuck",
  "cfg-if",
- "dashmap 6.1.0",
+ "dashmap",
  "fast-float2",
  "hashbrown 0.15.5",
  "icu_normalizer 1.5.0",
@@ -1863,19 +1863,6 @@ dependencies = [
 
 [[package]]
 name = "dashmap"
-version = "5.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
-dependencies = [
- "cfg-if",
- "hashbrown 0.14.5",
- "lock_api",
- "once_cell",
- "parking_lot_core",
-]
-
-[[package]]
-name = "dashmap"
 version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5041cc499144891f3790297212f32a74fb938e5136a14943f338ef9e0ae276cf"
@@ -1901,7 +1888,7 @@ dependencies = [
  "alloy-signer-local",
  "bytes",
  "clap",
- "dashmap 5.5.3",
+ "dashmap",
  "dotenvy",
  "eyre",
  "http",
@@ -3284,6 +3271,16 @@ dependencies = [
  "once_cell",
  "serdect",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "kanal"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e3953adf0cd667798b396c2fa13552d6d9b3269d7dd1154c4c416442d1ff574"
+dependencies = [
+ "futures-core",
+ "lock_api",
 ]
 
 [[package]]
@@ -5931,9 +5928,11 @@ dependencies = [
  "alloy-trie",
  "base64",
  "bincode 2.0.1",
+ "dashmap",
  "dyn-clone",
  "eyre",
  "futures",
+ "kanal",
  "lz4_flex",
  "mega-evm",
  "num_cpus",
@@ -5955,6 +5954,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
+ "tokio-util",
  "tracing",
  "zstd",
 ]
@@ -5969,10 +5969,12 @@ dependencies = [
  "base64",
  "bincode 2.0.1",
  "clap",
+ "dashmap",
  "eyre",
  "futures",
  "jsonrpsee 0.26.0",
  "jsonrpsee-types 0.26.0",
+ "kanal",
  "metrics",
  "metrics-exporter-prometheus",
  "num_cpus",
