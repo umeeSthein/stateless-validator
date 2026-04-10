@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -12,6 +12,7 @@ use clap::Parser;
 #[cfg(feature = "coverage")]
 use coverage::CoverageConfig;
 use coverage::CoverageState;
+use coverage_analyzer::CoverageAnalyzer;
 use eyre::{Result, anyhow, ensure};
 use futures::future;
 use revm::{primitives::KECCAK_EMPTY, state::Bytecode};
@@ -28,6 +29,7 @@ use validator_core::{
 };
 
 mod coverage;
+mod coverage_analyzer;
 mod metrics;
 
 /// Database filename for the validator.
@@ -130,6 +132,27 @@ struct CommandLineArgs {
     /// Path to JSONL coverage manifest file (defaults to <coverage-dir>/manifest.jsonl).
     #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_MANIFEST")]
     coverage_manifest: Option<String>,
+
+    /// Enable inline coverage analysis (requires --coverage).
+    /// Analyzes each block's coverage contribution and merges incrementally.
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_ANALYZE")]
+    coverage_analyze: bool,
+
+    /// Directory for merged coverage results (defaults to ./merged_results).
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_RESULTS_DIR")]
+    coverage_results_dir: Option<String>,
+
+    /// Path to the instrumented validator binary (defaults to current executable).
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_BINARY")]
+    coverage_binary: Option<String>,
+
+    /// Path to llvm-profdata binary (defaults to auto-detect).
+    #[clap(long, env = "STATELESS_VALIDATOR_LLVM_PROFDATA")]
+    llvm_profdata: Option<String>,
+
+    /// Path to llvm-cov binary (defaults to auto-detect).
+    #[clap(long, env = "STATELESS_VALIDATOR_LLVM_COV")]
+    llvm_cov: Option<String>,
 
     /// Logging configuration.
     #[command(flatten)]
@@ -252,6 +275,44 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         None
     };
 
+    let coverage_analyzer = if args.coverage_analyze {
+        if !args.coverage {
+            return Err(anyhow!("--coverage-analyze requires --coverage to be enabled"));
+        }
+
+        let results_dir = args
+            .coverage_results_dir
+            .as_deref()
+            .unwrap_or("merged_results");
+        let binary_path = match &args.coverage_binary {
+            Some(p) => p.clone(),
+            None => std::env::current_exe()?
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let llvm_profdata = coverage_analyzer::find_llvm_tool(
+            "llvm-profdata",
+            args.llvm_profdata.as_deref(),
+        )?;
+        let llvm_cov = coverage_analyzer::find_llvm_tool(
+            "llvm-cov",
+            args.llvm_cov.as_deref(),
+        )?;
+
+        info!("[Main] Coverage analyzer enabled — results: {results_dir}, binary: {binary_path}");
+        info!("[Main] llvm-profdata: {llvm_profdata}");
+        info!("[Main] llvm-cov: {llvm_cov}");
+
+        Some(Arc::new(Mutex::new(CoverageAnalyzer::new(
+            llvm_profdata,
+            llvm_cov,
+            binary_path,
+            PathBuf::from(results_dir),
+        )?)))
+    } else {
+        None
+    };
+
     let concurrent_workers = if args.coverage {
         info!("[Main] Coverage mode: forcing concurrent_workers = 1");
         1
@@ -278,7 +339,7 @@ async fn run(args: CommandLineArgs) -> Result<()> {
     );
 
     let validator_logic =
-        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state);
+        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state, coverage_analyzer);
 
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| anyhow!("Failed to register SIGTERM handler: {e}"))?;
@@ -327,6 +388,7 @@ async fn chain_sync(
     config: Arc<ChainSyncConfig>,
     chain_spec: Arc<ChainSpec>,
     coverage: Option<Arc<CoverageState>>,
+    coverage_analyzer: Option<Arc<Mutex<CoverageAnalyzer>>>,
 ) -> Result<()> {
     info!("[Chain Sync] Starting with {} validation workers", config.concurrent_workers);
 
@@ -372,6 +434,7 @@ async fn chain_sync(
             Arc::clone(&config),
             Arc::clone(&chain_spec),
             coverage.clone(),
+            coverage_analyzer.clone(),
         ));
     }
     info!("[Chain Sync] All validation workers started");
@@ -476,6 +539,7 @@ async fn validation_worker(
     config: Arc<ChainSyncConfig>,
     chain_spec: Arc<ChainSpec>,
     coverage: Option<Arc<CoverageState>>,
+    coverage_analyzer: Option<Arc<Mutex<CoverageAnalyzer>>>,
 ) -> Result<()> {
     info!("[Worker {}] Started", worker_id);
     loop {
@@ -485,6 +549,7 @@ async fn validation_worker(
             &validator_db,
             chain_spec.clone(),
             coverage.as_deref(),
+            coverage_analyzer.as_ref(),
         )
         .await
         {
@@ -526,6 +591,7 @@ async fn validate_one(
     validator_db: &ValidatorDB,
     chain_spec: Arc<ChainSpec>,
     coverage: Option<&CoverageState>,
+    coverage_analyzer: Option<&Arc<Mutex<CoverageAnalyzer>>>,
 ) -> Result<bool> {
     let t0 = Instant::now();
     match validator_db.get_next_task()? {
@@ -671,6 +737,35 @@ async fn validate_one(
                     warn!(
                         "[Worker {worker_id}] Failed to write coverage for block {block_number}: {e}"
                     );
+                }
+            }
+
+            // Inline coverage analysis: check if this block contributes new coverage
+            if let (Some(cov_state), Some(analyzer)) = (coverage, coverage_analyzer) {
+                let profraw_path = coverage::profraw_path(
+                    &cov_state.config.coverage_dir,
+                    block_number,
+                    block_hash,
+                );
+                if profraw_path.is_file() {
+                    match analyzer.lock() {
+                        Ok(mut a) => {
+                            if let Err(e) = a.analyze_block(
+                                &profraw_path,
+                                block_number,
+                                &format!("{block_hash:#x}"),
+                            ) {
+                                warn!(
+                                    "[Worker {worker_id}] Coverage analysis failed for block {block_number}: {e}"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[Worker {worker_id}] Failed to lock coverage analyzer: {e}"
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1350,7 +1445,7 @@ mod tests {
             ..ChainSyncConfig::default()
         });
 
-        chain_sync(client.clone(), validator_db, config, chain_spec, None).await.unwrap();
+        chain_sync(client.clone(), validator_db, config, chain_spec, None, None).await.unwrap();
 
         handle.stop().unwrap();
         info!("Mock RPC server has been shut down.");

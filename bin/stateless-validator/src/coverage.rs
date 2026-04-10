@@ -119,8 +119,13 @@ fn write_profile(
     block_hash: BlockHash,
     data: &[u8],
 ) -> eyre::Result<PathBuf> {
-    let filename = format!("block_{block_number}_{block_hash:#x}.profraw");
-    let path = coverage_dir.join(&filename);
+    let path = profraw_path(coverage_dir, block_number, block_hash);
     fs::write(&path, data)?;
     Ok(path)
+}
+
+/// Compute the profraw file path for a given block without writing anything.
+pub fn profraw_path(coverage_dir: &Path, block_number: BlockNumber, block_hash: BlockHash) -> PathBuf {
+    let filename = format!("block_{block_number}_{block_hash:#x}.profraw");
+    coverage_dir.join(filename)
 }
