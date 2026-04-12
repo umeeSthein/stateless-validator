@@ -14,7 +14,7 @@ use coverage::CoverageConfig;
 use coverage::CoverageState;
 use coverage_analyzer::CoverageAnalyzer;
 use eyre::{Result, anyhow, ensure};
-use futures::future;
+use futures::{StreamExt, future};
 use revm::{primitives::KECCAK_EMPTY, state::Bytecode};
 use salt::SaltWitness;
 use stateless_common::logging::{LogArgs, migrate_legacy_env_vars};
@@ -160,6 +160,11 @@ struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_WORKERS")]
     coverage_workers: Option<usize>,
 
+    /// Discrete block mode: comma-separated list of specific block numbers to validate
+    /// and generate profdata for. Requires --coverage. Skips chain sync entirely.
+    #[clap(long, env = "STATELESS_VALIDATOR_DISCRETE_BLOCKS", value_delimiter = ',')]
+    discrete_blocks: Option<Vec<u64>>,
+
     /// Maximum number of concurrent witness RPC requests.
     /// Limits in-flight witness fetches to avoid overwhelming the witness endpoint.
     #[clap(long, env = "STATELESS_VALIDATOR_MAX_CONCURRENT_WITNESS_REQUESTS")]
@@ -298,8 +303,9 @@ async fn run(args: CommandLineArgs) -> Result<()> {
             "[Main] Successfully initialized from block {} (number: {})",
             header.hash, header.number
         );
-    } else {
+    } else if args.discrete_blocks.is_none() {
         // If no start block was provided, ensure we have an existing canonical chain
+        // (not required in discrete block mode)
         ensure!(
             validator_db.get_local_tip()?.is_some(),
             "No trusted starting point found. Specify a trusted block with --start-block <blockhash>"
@@ -395,14 +401,42 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         if config.report_validation_results { "enabled" } else { "disabled" }
     );
 
-    let validator_logic =
-        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state, coverage_analyzer, genesis_json);
+    // Branch: discrete block mode vs continuous chain sync
+    let validator_logic = if let Some(ref block_numbers) = args.discrete_blocks {
+        ensure!(args.coverage, "--discrete-blocks requires --coverage to be enabled");
+        ensure!(!block_numbers.is_empty(), "--discrete-blocks must specify at least one block number");
+        info!(
+            "[Main] Discrete block mode: {} blocks to process",
+            block_numbers.len()
+        );
+        let blocks = block_numbers.clone();
+        tokio::spawn(discrete_block_coverage(
+            client.clone(),
+            validator_db.clone(),
+            config,
+            chain_spec,
+            coverage_state,
+            coverage_analyzer,
+            genesis_json,
+            blocks,
+        ))
+    } else {
+        tokio::spawn(chain_sync(
+            client.clone(),
+            validator_db.clone(),
+            config,
+            chain_spec,
+            coverage_state,
+            coverage_analyzer,
+            genesis_json,
+        ))
+    };
 
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| anyhow!("Failed to register SIGTERM handler: {e}"))?;
 
     tokio::select! {
-        res = validator_logic => res?,
+        res = validator_logic => res??,
         _ = signal::ctrl_c() => {
             info!("[Main] SIGINT received, shutting down.");
         }
@@ -574,6 +608,95 @@ async fn chain_sync(
             return Err(e);
         }
     }
+}
+
+/// Discrete block coverage mode: fetch and validate specific block numbers, then exit.
+///
+/// Instead of running the full chain sync, this fetches each specified block from RPC,
+/// queues it for validation, and waits for all blocks to be processed. Each block gets
+/// its own profraw file via the subprocess coverage worker.
+#[allow(clippy::too_many_arguments)]
+async fn discrete_block_coverage(
+    client: Arc<RpcClient>,
+    validator_db: Arc<ValidatorDB>,
+    config: Arc<ChainSyncConfig>,
+    chain_spec: Arc<ChainSpec>,
+    coverage: Option<Arc<CoverageState>>,
+    coverage_analyzer: Option<Arc<Mutex<CoverageAnalyzer>>>,
+    genesis_json: Option<Arc<String>>,
+    block_numbers: Vec<u64>,
+) -> Result<()> {
+    let total_blocks = block_numbers.len();
+    info!(
+        "[Discrete] Fetching {} blocks from RPC...",
+        total_blocks
+    );
+
+    // Step 1: Fetch all blocks from RPC and queue them
+    let mut fetch_tasks = futures::stream::FuturesUnordered::new();
+    for block_number in &block_numbers {
+        let client = Arc::clone(&client);
+        let block_number = *block_number;
+        fetch_tasks.push(async move {
+            let block_hash = client.get_block_hash(block_number).await?;
+            let (witness_result, block_result) = tokio::join!(
+                client.get_witness(block_number, block_hash),
+                client.get_block(BlockId::Number(block_number.into()), true)
+            );
+            let (salt_witness, mpt_witness) = witness_result?;
+            let block = block_result?;
+            Ok::<_, eyre::Error>((block, salt_witness, mpt_witness))
+        });
+    }
+
+    let mut queued = 0usize;
+    while let Some(result) = fetch_tasks.next().await {
+        match result {
+            Ok((block, salt_witness, mpt_witness)) => {
+                let bn = block.header.number;
+                validator_db.add_single_validation_task(block, salt_witness, mpt_witness)?;
+                queued += 1;
+                info!("[Discrete] Queued block {bn} ({queued}/{total_blocks})");
+            }
+            Err(e) => {
+                error!("[Discrete] Failed to fetch block: {e}");
+                return Err(e);
+            }
+        }
+    }
+    info!("[Discrete] All {total_blocks} blocks queued. Starting validation workers...");
+
+    // Step 2: Spawn validation workers
+    for worker_id in 0..config.concurrent_workers {
+        task::spawn(validation_worker(
+            worker_id,
+            Arc::clone(&client),
+            Arc::clone(&validator_db),
+            Arc::clone(&config),
+            Arc::clone(&chain_spec),
+            coverage.clone(),
+            coverage_analyzer.clone(),
+            genesis_json.clone(),
+        ));
+    }
+
+    // Step 3: Wait for all blocks to be validated
+    loop {
+        let completed = validator_db.completed_result_count();
+        let pending = validator_db.pending_task_count();
+        if completed >= total_blocks {
+            info!(
+                "[Discrete] All {total_blocks} blocks validated. Done."
+            );
+            break;
+        }
+        debug!(
+            "[Discrete] Progress: {completed}/{total_blocks} completed, {pending} pending"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    Ok(())
 }
 
 /// Validation worker that continuously processes blocks from the task queue

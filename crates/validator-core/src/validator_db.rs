@@ -911,6 +911,22 @@ impl ValidatorDB {
         Ok(())
     }
 
+    /// Returns the number of pending tasks in the in-memory queue.
+    pub fn pending_task_count(&self) -> usize {
+        self.pending_blocks
+            .as_ref()
+            .map(|pb| pb.pending.read().unwrap().len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of completed validation results in the in-memory store.
+    pub fn completed_result_count(&self) -> usize {
+        self.pending_blocks
+            .as_ref()
+            .map(|pb| pb.results.read().unwrap().len())
+            .unwrap_or(0)
+    }
+
     /// Claims the next validation task atomically
     ///
     /// Workers call this to get the next block that needs validation. The method
