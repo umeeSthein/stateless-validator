@@ -155,6 +155,16 @@ struct CommandLineArgs {
     #[clap(long, env = "STATELESS_VALIDATOR_LLVM_COV")]
     llvm_cov: Option<String>,
 
+    /// Number of concurrent coverage worker subprocesses (defaults to number of CPUs).
+    /// Controls how many blocks are validated in parallel during coverage mode.
+    #[clap(long, env = "STATELESS_VALIDATOR_COVERAGE_WORKERS")]
+    coverage_workers: Option<usize>,
+
+    /// Maximum number of concurrent witness RPC requests.
+    /// Limits in-flight witness fetches to avoid overwhelming the witness endpoint.
+    #[clap(long, env = "STATELESS_VALIDATOR_MAX_CONCURRENT_WITNESS_REQUESTS")]
+    max_concurrent_witness_requests: Option<usize>,
+
     /// Logging configuration.
     #[command(flatten)]
     log: LogArgs,
@@ -228,7 +238,12 @@ async fn run(args: CommandLineArgs) -> Result<()> {
 
     let work_dir = PathBuf::from(args.data_dir);
 
-    let rpc_config = RpcClientConfig::validator().with_metrics(Arc::new(metrics::ValidatorMetrics));
+    let mut rpc_config =
+        RpcClientConfig::validator().with_metrics(Arc::new(metrics::ValidatorMetrics));
+    if let Some(limit) = args.max_concurrent_witness_requests {
+        info!("[Main] Max concurrent witness requests: {limit}");
+        rpc_config = rpc_config.with_max_concurrent_witness_requests(limit);
+    }
     let client = Arc::new(RpcClient::new_with_config(
         &args.rpc_endpoint,
         &args.witness_endpoint,
@@ -354,7 +369,13 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         None
     };
 
-    let concurrent_workers = num_cpus::get();
+    let concurrent_workers = if args.coverage {
+        let workers = args.coverage_workers.unwrap_or_else(num_cpus::get);
+        info!("[Main] Coverage mode: {workers} concurrent subprocess workers");
+        workers
+    } else {
+        num_cpus::get()
+    };
 
     let config = Arc::new(ChainSyncConfig {
         concurrent_workers,
