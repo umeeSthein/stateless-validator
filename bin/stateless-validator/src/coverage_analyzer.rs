@@ -217,6 +217,10 @@ pub struct ContributingBlock {
     pub cumulative_covered: usize,
     pub cumulative_coverage_pct: f64,
     pub new_lines_detail: Vec<(String, u32)>,
+    /// Full covered set for this block — used for redundancy checks.
+    /// Skipped during serialization (rebuilt from profdata on recovery).
+    #[serde(skip)]
+    pub covered_set: HashSet<(String, u32)>,
 }
 
 /// Summary persisted to `coverage_summary.json`.
@@ -240,6 +244,7 @@ pub struct CoverageAnalyzer {
     binary_path: String,
     results_dir: PathBuf,
     merged_profdata_path: PathBuf,
+    block_profdata_dir: PathBuf,
     global_covered_set: HashSet<(String, u32)>,
     total_instrumented_lines: usize,
     contributing_blocks: Vec<ContributingBlock>,
@@ -256,6 +261,8 @@ impl CoverageAnalyzer {
     ) -> Result<Self> {
         fs::create_dir_all(&results_dir)?;
         let merged_profdata_path = results_dir.join("merged.profdata");
+        let block_profdata_dir = results_dir.join("block_profdata");
+        fs::create_dir_all(&block_profdata_dir)?;
 
         let mut analyzer = Self {
             llvm_profdata,
@@ -263,6 +270,7 @@ impl CoverageAnalyzer {
             binary_path,
             results_dir,
             merged_profdata_path,
+            block_profdata_dir,
             global_covered_set: HashSet::new(),
             total_instrumented_lines: 0,
             contributing_blocks: Vec::new(),
@@ -291,32 +299,58 @@ impl CoverageAnalyzer {
             self.total_blocks_analyzed = summary.total_blocks_analyzed;
         }
 
-        // Rebuild global_covered_set from merged.profdata if it exists
-        if self.merged_profdata_path.is_file() {
-            match self.export_coverage_json(&self.merged_profdata_path.clone()) {
+        // Rebuild each block's covered_set from its individual profdata
+        let mut blocks_to_remove = Vec::new();
+        for (i, block) in self.contributing_blocks.iter_mut().enumerate() {
+            let profdata_path = self.block_profdata_dir.join(format!("block_{}.profdata", block.block_number));
+            if !profdata_path.is_file() {
+                tracing::warn!(
+                    "[Coverage] Recovery: profdata missing for block {}, removing from contributing set",
+                    block.block_number
+                );
+                blocks_to_remove.push(i);
+                continue;
+            }
+            match export_coverage_json_static(
+                &self.llvm_cov, &self.binary_path, &profdata_path,
+            ) {
                 Ok(json_bytes) => {
                     let (covered_set, total_inst, _) = parse_coverage_json(&json_bytes)?;
-                    self.global_covered_set = covered_set;
-                    self.total_instrumented_lines = total_inst;
-                    info!(
-                        "[Coverage] Recovered: {}/{} lines ({:.2}%), {} contributing blocks from {} analyzed",
-                        self.global_covered_set.len(),
-                        self.total_instrumented_lines,
-                        if self.total_instrumented_lines > 0 {
-                            self.global_covered_set.len() as f64 / self.total_instrumented_lines as f64 * 100.0
-                        } else {
-                            0.0
-                        },
-                        self.contributing_blocks.len(),
-                        self.total_blocks_analyzed,
-                    );
+                    block.covered_set = covered_set;
+                    if self.total_instrumented_lines == 0 && total_inst > 0 {
+                        self.total_instrumented_lines = total_inst;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "[Coverage] Failed to recover from merged.profdata: {e}. Starting fresh."
+                        "[Coverage] Recovery: failed to parse profdata for block {}: {e}, removing",
+                        block.block_number
                     );
+                    blocks_to_remove.push(i);
                 }
             }
+        }
+
+        // Remove blocks with missing/broken profdata (reverse order to preserve indices)
+        for i in blocks_to_remove.into_iter().rev() {
+            self.contributing_blocks.remove(i);
+        }
+
+        // Rebuild global_covered_set from all surviving blocks
+        self.global_covered_set.clear();
+        for block in &self.contributing_blocks {
+            self.global_covered_set.extend(block.covered_set.iter().cloned());
+        }
+
+        if !self.contributing_blocks.is_empty() {
+            info!(
+                "[Coverage] Recovered: {}/{} lines ({:.2}%), {} contributing blocks from {} analyzed",
+                self.global_covered_set.len(),
+                self.total_instrumented_lines,
+                self.coverage_pct(),
+                self.contributing_blocks.len(),
+                self.total_blocks_analyzed,
+            );
         }
 
         Ok(())
@@ -324,22 +358,7 @@ impl CoverageAnalyzer {
 
     /// Run `llvm-cov export` and return the raw JSON bytes.
     fn export_coverage_json(&self, profdata_path: &Path) -> Result<Vec<u8>> {
-        let output = Command::new(&self.llvm_cov)
-            .args([
-                "export",
-                &self.binary_path,
-                &format!("--instr-profile={}", profdata_path.display()),
-                "--ignore-filename-regex=(?!.*mega-evm)",
-            ])
-            .output()
-            .map_err(|e| eyre!("Failed to run llvm-cov: {e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(eyre!("llvm-cov export failed: {stderr}"));
-        }
-
-        Ok(output.stdout)
+        export_coverage_json_static(&self.llvm_cov, &self.binary_path, profdata_path)
     }
 
     /// Analyze a single block's coverage contribution.
@@ -395,8 +414,12 @@ impl CoverageAnalyzer {
             return Ok(false);
         }
 
-        // Step 5: New coverage found — merge profdata
-        self.merge_into_merged_profdata(&tmp_profdata)?;
+        // Step 5: New coverage found — save block profdata for future redundancy checks
+        let block_profdata_path = self.block_profdata_dir.join(format!("block_{block_number}.profdata"));
+        fs::rename(&tmp_profdata, &block_profdata_path)?;
+
+        // Merge into accumulated merged.profdata
+        self.merge_into_merged_profdata(&block_profdata_path)?;
 
         // Update in-memory state
         let new_count = new_lines.len();
@@ -412,6 +435,7 @@ impl CoverageAnalyzer {
             cumulative_covered: self.global_covered_set.len(),
             cumulative_coverage_pct: cumulative_pct,
             new_lines_detail: new_lines,
+            covered_set: block_covered_set,
         });
 
         info!(
@@ -424,11 +448,13 @@ impl CoverageAnalyzer {
             self.total_instrumented_lines,
         );
 
-        // Step 6: Persist to disk
+        // Step 6: Eliminate blocks made redundant by this new addition
+        self.eliminate_redundant_blocks()?;
+
+        // Step 7: Persist to disk
         self.save_results()?;
 
-        // Clean up tmp files
-        let _ = fs::remove_file(&tmp_profdata);
+        // Clean up profraw (block profdata is retained in block_profdata/)
         let _ = fs::remove_file(profraw_path);
 
         Ok(true)
@@ -440,6 +466,115 @@ impl CoverageAnalyzer {
         } else {
             self.global_covered_set.len() as f64 / self.total_instrumented_lines as f64 * 100.0
         }
+    }
+
+    /// Remove contributing blocks whose coverage is fully subsumed by other blocks.
+    ///
+    /// For each block, check if every line it covers is also covered by at least
+    /// one other contributing block. If so, the block is redundant and can be evicted.
+    fn eliminate_redundant_blocks(&mut self) -> Result<()> {
+        if self.contributing_blocks.len() <= 1 {
+            return Ok(());
+        }
+
+        // Find indices of redundant blocks
+        let mut redundant_indices = Vec::new();
+        for i in 0..self.contributing_blocks.len() {
+            // Build the union of all OTHER blocks' covered sets
+            let others_union: HashSet<&(String, u32)> = self.contributing_blocks.iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, b)| b.covered_set.iter())
+                .collect();
+
+            // Check if this block's entire covered_set is subsumed
+            let is_redundant = self.contributing_blocks[i].covered_set
+                .iter()
+                .all(|line| others_union.contains(line));
+
+            if is_redundant {
+                redundant_indices.push(i);
+            }
+        }
+
+        if redundant_indices.is_empty() {
+            return Ok(());
+        }
+
+        // Evict redundant blocks (reverse order to preserve indices)
+        for &i in redundant_indices.iter().rev() {
+            let block = &self.contributing_blocks[i];
+            let profdata_path = self.block_profdata_dir.join(format!("block_{}.profdata", block.block_number));
+            info!(
+                "[Coverage] Block {} evicted: fully covered by other blocks",
+                block.block_number
+            );
+            let _ = fs::remove_file(&profdata_path);
+            self.contributing_blocks.remove(i);
+        }
+
+        // Rebuild merged.profdata from surviving blocks
+        self.rebuild_merged_profdata()?;
+
+        // Recalculate global_covered_set from surviving blocks
+        self.global_covered_set.clear();
+        for block in &self.contributing_blocks {
+            self.global_covered_set.extend(block.covered_set.iter().cloned());
+        }
+
+        // Update cumulative stats on surviving blocks
+        let mut cumulative = 0usize;
+        for block in &mut self.contributing_blocks {
+            cumulative += block.new_lines_count;
+            block.cumulative_covered = cumulative;
+            block.cumulative_coverage_pct = if self.total_instrumented_lines > 0 {
+                cumulative as f64 / self.total_instrumented_lines as f64 * 100.0
+            } else {
+                0.0
+            };
+        }
+
+        Ok(())
+    }
+
+    /// Rebuild `merged.profdata` from all surviving blocks' individual profdata files.
+    fn rebuild_merged_profdata(&self) -> Result<()> {
+        let profdata_paths: Vec<String> = self.contributing_blocks
+            .iter()
+            .map(|b| {
+                self.block_profdata_dir
+                    .join(format!("block_{}.profdata", b.block_number))
+                    .display()
+                    .to_string()
+            })
+            .collect();
+
+        if profdata_paths.is_empty() {
+            // No surviving blocks — remove merged.profdata
+            let _ = fs::remove_file(&self.merged_profdata_path);
+            return Ok(());
+        }
+
+        let tmp_merged = self.results_dir.join("merged_tmp.profdata");
+        let mut args = vec!["merge", "-sparse"];
+        args.extend(profdata_paths.iter().map(|s| s.as_str()));
+        args.push("-o");
+        let tmp_str = tmp_merged.display().to_string();
+        args.push(&tmp_str);
+
+        let output = Command::new(&self.llvm_profdata)
+            .args(&args)
+            .output()
+            .map_err(|e| eyre!("Failed to run llvm-profdata merge: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = fs::remove_file(&tmp_merged);
+            return Err(eyre!("llvm-profdata merge rebuild failed: {stderr}"));
+        }
+
+        fs::rename(&tmp_merged, &self.merged_profdata_path)?;
+        Ok(())
     }
 
     /// Convert a single profraw into a profdata file.
@@ -525,6 +660,26 @@ impl CoverageAnalyzer {
 
         Ok(())
     }
+}
+
+/// Run `llvm-cov export` without requiring `&self`. Used during recovery.
+fn export_coverage_json_static(llvm_cov: &str, binary_path: &str, profdata_path: &Path) -> Result<Vec<u8>> {
+    let output = Command::new(llvm_cov)
+        .args([
+            "export",
+            binary_path,
+            &format!("--instr-profile={}", profdata_path.display()),
+            "--ignore-filename-regex=(?!.*mega-evm)",
+        ])
+        .output()
+        .map_err(|e| eyre!("Failed to run llvm-cov: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(eyre!("llvm-cov export failed: {stderr}"));
+    }
+
+    Ok(output.stdout)
 }
 
 /// Write bytes to a file atomically via write-to-tmp + rename.
