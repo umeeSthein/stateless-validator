@@ -30,6 +30,7 @@ use validator_core::{
 
 mod coverage;
 mod coverage_analyzer;
+mod coverage_worker;
 mod metrics;
 
 /// Database filename for the validator.
@@ -157,11 +158,41 @@ struct CommandLineArgs {
     /// Logging configuration.
     #[command(flatten)]
     log: LogArgs,
+
+    /// Internal: run as a coverage worker subprocess. Not for end-user use.
+    #[clap(long, hide = true)]
+    internal_coverage_worker: bool,
+
+    /// Internal: path to serialized worker input file.
+    #[clap(long, hide = true)]
+    worker_input: Option<String>,
+
+    /// Internal: path to write profraw output.
+    #[clap(long, hide = true)]
+    worker_profraw_output: Option<String>,
 }
 
 fn main() -> Result<()> {
     migrate_legacy_env_vars();
     let args = CommandLineArgs::parse();
+
+    // Coverage worker subprocess: skip all normal startup, run validation + capture, exit.
+    if args.internal_coverage_worker {
+        let input_path = args
+            .worker_input
+            .as_deref()
+            .ok_or_else(|| anyhow!("--worker-input required with --internal-coverage-worker"))?;
+        let profraw_output = args
+            .worker_profraw_output
+            .as_deref()
+            .ok_or_else(|| anyhow!("--worker-profraw-output required with --internal-coverage-worker"))?;
+        // This function never returns — it calls std::process::exit().
+        coverage_worker::run_coverage_worker(
+            std::path::Path::new(input_path),
+            std::path::Path::new(profraw_output),
+        );
+    }
+
     let _log_guard = args.log.init_tracing()?;
 
     let runtime = tokio::runtime::Runtime::new()
@@ -211,6 +242,16 @@ async fn run(args: CommandLineArgs) -> Result<()> {
     let chain_spec =
         Arc::new(load_or_create_chain_spec(&validator_db, args.genesis_file.as_deref())?);
     info!("[Main] Chain spec loaded successfully");
+
+    // In coverage mode, cache the genesis JSON for subprocess workers.
+    let genesis_json: Option<Arc<String>> = if args.coverage {
+        let genesis = validator_db
+            .load_genesis()?
+            .ok_or_else(|| anyhow!("Genesis not found in DB; required for coverage mode"))?;
+        Some(Arc::new(serde_json::to_string(&genesis)?))
+    } else {
+        None
+    };
 
     // Handle optional start block initialization
     if let Some(start_block_str) = &args.start_block {
@@ -313,12 +354,7 @@ async fn run(args: CommandLineArgs) -> Result<()> {
         None
     };
 
-    let concurrent_workers = if args.coverage {
-        info!("[Main] Coverage mode: forcing concurrent_workers = 1");
-        1
-    } else {
-        num_cpus::get()
-    };
+    let concurrent_workers = num_cpus::get();
 
     let config = Arc::new(ChainSyncConfig {
         concurrent_workers,
@@ -339,7 +375,7 @@ async fn run(args: CommandLineArgs) -> Result<()> {
     );
 
     let validator_logic =
-        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state, coverage_analyzer);
+        chain_sync(client.clone(), validator_db.clone(), config, chain_spec, coverage_state, coverage_analyzer, genesis_json);
 
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .map_err(|e| anyhow!("Failed to register SIGTERM handler: {e}"))?;
@@ -389,6 +425,7 @@ async fn chain_sync(
     chain_spec: Arc<ChainSpec>,
     coverage: Option<Arc<CoverageState>>,
     coverage_analyzer: Option<Arc<Mutex<CoverageAnalyzer>>>,
+    genesis_json: Option<Arc<String>>,
 ) -> Result<()> {
     info!("[Chain Sync] Starting with {} validation workers", config.concurrent_workers);
 
@@ -435,6 +472,7 @@ async fn chain_sync(
             Arc::clone(&chain_spec),
             coverage.clone(),
             coverage_analyzer.clone(),
+            genesis_json.clone(),
         ));
     }
     info!("[Chain Sync] All validation workers started");
@@ -532,6 +570,7 @@ async fn chain_sync(
 ///
 /// # Returns
 /// * Never returns under normal operation - runs indefinitely until externally terminated
+#[allow(clippy::too_many_arguments)]
 async fn validation_worker(
     worker_id: usize,
     client: Arc<RpcClient>,
@@ -540,6 +579,7 @@ async fn validation_worker(
     chain_spec: Arc<ChainSpec>,
     coverage: Option<Arc<CoverageState>>,
     coverage_analyzer: Option<Arc<Mutex<CoverageAnalyzer>>>,
+    genesis_json: Option<Arc<String>>,
 ) -> Result<()> {
     info!("[Worker {}] Started", worker_id);
     loop {
@@ -550,6 +590,7 @@ async fn validation_worker(
             chain_spec.clone(),
             coverage.as_deref(),
             coverage_analyzer.as_ref(),
+            genesis_json.as_ref(),
         )
         .await
         {
@@ -592,6 +633,7 @@ async fn validate_one(
     chain_spec: Arc<ChainSpec>,
     coverage: Option<&CoverageState>,
     coverage_analyzer: Option<&Arc<Mutex<CoverageAnalyzer>>>,
+    genesis_json: Option<&Arc<String>>,
 ) -> Result<bool> {
     let t0 = Instant::now();
     match validator_db.get_next_task()? {
@@ -652,42 +694,73 @@ async fn validate_one(
                 .withdrawals_root
                 .ok_or(eyre::eyre!("Withdrawals root not found in block {block_hash}"))?;
 
-            // Validate in a blocking thread so async tasks (reporter, tracker, etc.) stay
-            // responsive.
-            let _capture_coverage = coverage.is_some();
-            let (validation_result, coverage_data) = task::spawn_blocking(move || {
-                #[cfg(feature = "coverage")]
-                if _capture_coverage {
-                    minicov::reset_coverage();
-                }
-                let result =
-                    validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None);
-                #[cfg(feature = "coverage")]
-                let cov_data = if _capture_coverage {
-                    let mut buf = Vec::new();
-                    // SAFETY: Coverage counters are process-global. In coverage mode we
-                    // force a single validation worker, so no concurrent validation
-                    // can race with the capture.
-                    match unsafe { minicov::capture_coverage(&mut buf) } {
-                        Ok(()) => Some(buf),
-                        Err(e) => {
-                            tracing::warn!("Failed to capture coverage: {e}");
-                            None
-                        }
-                    }
+            // Validate the block. In coverage mode, spawn a subprocess so each block
+            // gets its own LLVM counter array (enabling parallel profraw generation).
+            // Without coverage, run in-process on the blocking thread pool.
+            let (validation_result, coverage_profraw_path) = if let Some(cov_state) = coverage {
+                let genesis_json = genesis_json
+                    .expect("genesis_json must be set in coverage mode")
+                    .clone();
+                let profraw_path = coverage::profraw_path(
+                    &cov_state.config.coverage_dir,
+                    block_number,
+                    block_hash,
+                );
+                let worker_input = coverage_worker::CoverageWorkerInput::new(
+                    &serde_json::from_str::<alloy_genesis::Genesis>(&genesis_json)?,
+                    &block,
+                    &witness,
+                    &mpt_witness,
+                    &contracts,
+                )?;
+                let coverage_dir = cov_state.config.coverage_dir.clone();
+                let profraw_out = profraw_path.clone();
+                let worker_output = task::spawn_blocking(move || {
+                    coverage_worker::spawn_coverage_worker(
+                        &worker_input,
+                        &coverage_dir,
+                        block_number,
+                        &profraw_out,
+                    )
+                })
+                .await
+                .map_err(|e| eyre::eyre!("Coverage worker task panicked: {e}"))??;
+
+                let result: Result<(), String> = if worker_output.success {
+                    Ok(())
                 } else {
-                    None
+                    Err(worker_output.error.unwrap_or_else(|| "unknown error".to_string()))
                 };
-                #[cfg(not(feature = "coverage"))]
-                let cov_data: Option<Vec<u8>> = None;
-                (result, cov_data)
-            })
-            .await
-            .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
+                (result, Some(profraw_path))
+            } else {
+                let result = task::spawn_blocking(move || {
+                    validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None)
+                })
+                .await
+                .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
+
+                let result = match result {
+                    Ok(stats) => {
+                        metrics::on_validation_success(
+                            start.elapsed().as_secs_f64(),
+                            stats.witness_verification_time,
+                            stats.block_replay_time,
+                            stats.salt_update_time,
+                            tx_count,
+                            gas_used,
+                            stats.state_reads,
+                            stats.state_writes,
+                        );
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                (result, None)
+            };
             let t_validate = start.elapsed();
 
             let (success, error_message) = match &validation_result {
-                Ok(stats) => {
+                Ok(()) => {
                     info!(
                         "[Worker {worker_id}] Validated block {block_number} \
                          get_task={t_task_ms}ms extract={t_extract_ms}ms cache={t_cache_ms}ms \
@@ -703,16 +776,6 @@ async fn validate_one(
                         cached = cached_count,
                         missing = missing_count,
                     );
-                    metrics::on_validation_success(
-                        start.elapsed().as_secs_f64(),
-                        stats.witness_verification_time,
-                        stats.block_replay_time,
-                        stats.salt_update_time,
-                        tx_count,
-                        gas_used,
-                        stats.state_reads,
-                        stats.state_writes,
-                    );
                     (true, None)
                 }
                 Err(e) => {
@@ -722,49 +785,26 @@ async fn validate_one(
             };
             metrics::on_worker_task_done(worker_id, success);
 
-            // Write coverage profile and manifest entry (on both success and failure)
-            if let (Some(cov_state), Some(cov_bytes)) = (coverage, coverage_data) {
-                let elapsed_ms = start.elapsed().as_millis() as u64;
-                if let Err(e) = cov_state.write_block_coverage(
-                    block_number,
-                    block_hash,
-                    success,
-                    tx_count,
-                    gas_used,
-                    elapsed_ms,
-                    &cov_bytes,
-                ) {
-                    warn!(
-                        "[Worker {worker_id}] Failed to write coverage for block {block_number}: {e}"
-                    );
-                }
-            }
-
             // Inline coverage analysis: check if this block contributes new coverage
-            if let (Some(cov_state), Some(analyzer)) = (coverage, coverage_analyzer) {
-                let profraw_path = coverage::profraw_path(
-                    &cov_state.config.coverage_dir,
-                    block_number,
-                    block_hash,
-                );
-                if profraw_path.is_file() {
-                    match analyzer.lock() {
-                        Ok(mut a) => {
-                            if let Err(e) = a.analyze_block(
-                                &profraw_path,
-                                block_number,
-                                &format!("{block_hash:#x}"),
-                            ) {
-                                warn!(
-                                    "[Worker {worker_id}] Coverage analysis failed for block {block_number}: {e}"
-                                );
-                            }
-                        }
-                        Err(e) => {
+            if let (Some(analyzer), Some(profraw_path)) = (coverage_analyzer, &coverage_profraw_path)
+                && profraw_path.is_file()
+            {
+                match analyzer.lock() {
+                    Ok(mut a) => {
+                        if let Err(e) = a.analyze_block(
+                            profraw_path,
+                            block_number,
+                            &format!("{block_hash:#x}"),
+                        ) {
                             warn!(
-                                "[Worker {worker_id}] Failed to lock coverage analyzer: {e}"
+                                "[Worker {worker_id}] Coverage analysis failed for block {block_number}: {e}"
                             );
                         }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[Worker {worker_id}] Failed to lock coverage analyzer: {e}"
+                        );
                     }
                 }
             }
@@ -1445,7 +1485,7 @@ mod tests {
             ..ChainSyncConfig::default()
         });
 
-        chain_sync(client.clone(), validator_db, config, chain_spec, None, None).await.unwrap();
+        chain_sync(client.clone(), validator_db, config, chain_spec, None, None, None).await.unwrap();
 
         handle.stop().unwrap();
         info!("Mock RPC server has been shut down.");
