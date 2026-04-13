@@ -468,50 +468,86 @@ impl CoverageAnalyzer {
         }
     }
 
-    /// Remove contributing blocks whose coverage is fully subsumed by other blocks.
+    /// Recompute the minimum contributing set using the greedy set cover algorithm.
     ///
-    /// For each block, check if every line it covers is also covered by at least
-    /// one other contributing block. If so, the block is redundant and can be evicted.
+    /// Each round picks the block that covers the most **uncovered** lines, until all
+    /// lines in `global_covered_set` are covered. Blocks not selected are evicted
+    /// (profdata deleted). This produces a near-optimal minimum set (greedy gives a
+    /// ln(n)-approximation).
     fn eliminate_redundant_blocks(&mut self) -> Result<()> {
         if self.contributing_blocks.len() <= 1 {
             return Ok(());
         }
 
-        // Find indices of redundant blocks
-        let mut redundant_indices = Vec::new();
-        for i in 0..self.contributing_blocks.len() {
-            // Build the union of all OTHER blocks' covered sets
-            let others_union: HashSet<&(String, u32)> = self.contributing_blocks.iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .flat_map(|(_, b)| b.covered_set.iter())
-                .collect();
+        let target = self.global_covered_set.clone();
+        let mut uncovered = target.clone();
+        let mut selected_indices = Vec::new();
+        let mut remaining: Vec<usize> = (0..self.contributing_blocks.len()).collect();
 
-            // Check if this block's entire covered_set is subsumed
-            let is_redundant = self.contributing_blocks[i].covered_set
+        // Greedy: each round, pick the block covering the most uncovered lines
+        while !uncovered.is_empty() && !remaining.is_empty() {
+            let best_pos = remaining
                 .iter()
-                .all(|line| others_union.contains(line));
+                .enumerate()
+                .max_by_key(|&(_, &idx)| {
+                    self.contributing_blocks[idx]
+                        .covered_set
+                        .intersection(&uncovered)
+                        .count()
+                })
+                .map(|(pos, _)| pos);
 
-            if is_redundant {
-                redundant_indices.push(i);
+            let Some(best_pos) = best_pos else { break };
+            let best_idx = remaining.remove(best_pos);
+            let contribution = self.contributing_blocks[best_idx]
+                .covered_set
+                .intersection(&uncovered)
+                .count();
+
+            if contribution == 0 {
+                // No remaining block covers any uncovered line — done
+                break;
             }
+
+            // Remove newly covered lines from uncovered set
+            for line in &self.contributing_blocks[best_idx].covered_set {
+                uncovered.remove(line);
+            }
+            selected_indices.push(best_idx);
         }
 
-        if redundant_indices.is_empty() {
+        // Check if any blocks were eliminated
+        if selected_indices.len() == self.contributing_blocks.len() {
             return Ok(());
         }
 
-        // Evict redundant blocks (reverse order to preserve indices)
-        for &i in redundant_indices.iter().rev() {
+        let selected_set: HashSet<usize> = selected_indices.iter().copied().collect();
+        let evicted: Vec<usize> = (0..self.contributing_blocks.len())
+            .filter(|i| !selected_set.contains(i))
+            .collect();
+
+        for &i in &evicted {
             let block = &self.contributing_blocks[i];
             let profdata_path = self.block_profdata_dir.join(format!("block_{}.profdata", block.block_number));
             info!(
-                "[Coverage] Block {} evicted: fully covered by other blocks",
+                "[Coverage] Block {} evicted by greedy set cover",
                 block.block_number
             );
             let _ = fs::remove_file(&profdata_path);
-            self.contributing_blocks.remove(i);
         }
+
+        // Keep only selected blocks, preserving greedy selection order
+        let new_blocks: Vec<ContributingBlock> = selected_indices
+            .iter()
+            .map(|&i| self.contributing_blocks[i].clone())
+            .collect();
+
+        info!(
+            "[Coverage] Greedy set cover: {} -> {} blocks",
+            self.contributing_blocks.len(),
+            new_blocks.len()
+        );
+        self.contributing_blocks = new_blocks;
 
         // Rebuild merged.profdata from surviving blocks
         self.rebuild_merged_profdata()?;
@@ -522,13 +558,15 @@ impl CoverageAnalyzer {
             self.global_covered_set.extend(block.covered_set.iter().cloned());
         }
 
-        // Update cumulative stats on surviving blocks
-        let mut cumulative = 0usize;
+        // Update cumulative stats in greedy selection order
+        let mut cumulative_set: HashSet<(String, u32)> = HashSet::new();
         for block in &mut self.contributing_blocks {
-            cumulative += block.new_lines_count;
-            block.cumulative_covered = cumulative;
+            let new_count = block.covered_set.difference(&cumulative_set).count();
+            cumulative_set.extend(block.covered_set.iter().cloned());
+            block.new_lines_count = new_count;
+            block.cumulative_covered = cumulative_set.len();
             block.cumulative_coverage_pct = if self.total_instrumented_lines > 0 {
-                cumulative as f64 / self.total_instrumented_lines as f64 * 100.0
+                cumulative_set.len() as f64 / self.total_instrumented_lines as f64 * 100.0
             } else {
                 0.0
             };

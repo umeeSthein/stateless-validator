@@ -15,7 +15,7 @@ DATA_DIR="/home/fft/coverage_online"
 RPC_ENDPOINT="https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
 WITNESS_ENDPOINT="http://localhost:8600,https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
 GENESIS_FILE="/home/fft/coverage_online/genesis.json"
-START_BLOCK=""  # Leave empty to auto-detect from RPC (latest - 5)
+START_BLOCK=""
 
 # Logging
 LOG_FILE_DIRECTORY="/home/fft/coverage_online/logs"
@@ -31,9 +31,9 @@ COVERAGE_RESULTS_DIR="/home/fft/coverage_online/output/results"
 COVERAGE_BINARY=""
 LLVM_PROFDATA="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
 LLVM_COV="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov"
-COVERAGE_WORKERS="4"
+COVERAGE_WORKERS="2"
 DISCRETE_BLOCKS="10001452,7301261,10000376,10001651,10000001,10004174,10003529,10002742,10001114"
-MAX_CONCURRENT_WITNESS_REQUESTS="5"
+MAX_CONCURRENT_WITNESS_REQUESTS="4"
 
 # --- Parse arguments (override defaults) ---
 while [[ $# -gt 0 ]]; do
@@ -69,7 +69,7 @@ Core:
   --rpc-endpoint URL                      Ethereum RPC endpoint
   --witness-endpoint URL[,URL]            Witness endpoint (primary[,fallback])
   --genesis-file PATH                     Genesis JSON file
-  --start-block HASH                      Trusted start block hash (auto-detected if empty, not needed with --discrete-blocks)
+  --start-block HASH                      Trusted start block hash (not needed with --discrete-blocks)
   --binary PATH                           Path to the validator binary
 
 Logging:
