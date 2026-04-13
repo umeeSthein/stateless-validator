@@ -188,25 +188,32 @@ struct CommandLineArgs {
 }
 
 fn main() -> Result<()> {
+    // Coverage worker subprocess: intercept BEFORE clap parsing, because the
+    // subprocess is invoked without the full set of required CLI args (--data-dir,
+    // --rpc-endpoint, etc.) and clap would reject them.
+    {
+        let raw_args: Vec<String> = std::env::args().collect();
+        if raw_args.iter().any(|a| a == "--internal-coverage-worker") {
+            let input_path = raw_args
+                .iter()
+                .position(|a| a == "--worker-input")
+                .and_then(|i| raw_args.get(i + 1))
+                .expect("--worker-input required with --internal-coverage-worker");
+            let profraw_output = raw_args
+                .iter()
+                .position(|a| a == "--worker-profraw-output")
+                .and_then(|i| raw_args.get(i + 1))
+                .expect("--worker-profraw-output required with --internal-coverage-worker");
+            // This function never returns — it calls std::process::exit().
+            coverage_worker::run_coverage_worker(
+                std::path::Path::new(input_path),
+                std::path::Path::new(profraw_output),
+            );
+        }
+    }
+
     migrate_legacy_env_vars();
     let args = CommandLineArgs::parse();
-
-    // Coverage worker subprocess: skip all normal startup, run validation + capture, exit.
-    if args.internal_coverage_worker {
-        let input_path = args
-            .worker_input
-            .as_deref()
-            .ok_or_else(|| anyhow!("--worker-input required with --internal-coverage-worker"))?;
-        let profraw_output = args
-            .worker_profraw_output
-            .as_deref()
-            .ok_or_else(|| anyhow!("--worker-profraw-output required with --internal-coverage-worker"))?;
-        // This function never returns — it calls std::process::exit().
-        coverage_worker::run_coverage_worker(
-            std::path::Path::new(input_path),
-            std::path::Path::new(profraw_output),
-        );
-    }
 
     let _log_guard = args.log.init_tracing()?;
 
@@ -680,19 +687,40 @@ async fn discrete_block_coverage(
         ));
     }
 
-    // Step 3: Wait for all blocks to be validated
+    // Step 3: Wait for all blocks to be validated.
+    // Workers consume from pending queue and store results. When pending is empty and
+    // workers are idle, all blocks have been attempted (successfully or not).
+    let mut last_log = Instant::now();
     loop {
         let completed = validator_db.completed_result_count();
         let pending = validator_db.pending_task_count();
+
         if completed >= total_blocks {
-            info!(
-                "[Discrete] All {total_blocks} blocks validated. Done."
+            info!("[Discrete] All {total_blocks} blocks validated successfully. Done.");
+            break;
+        }
+
+        // If pending queue is drained but not all completed, some blocks failed.
+        // Give workers a moment to finish in-flight tasks, then report and exit.
+        if pending == 0 && completed < total_blocks {
+            // Wait a bit for in-flight validations to land
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let completed = validator_db.completed_result_count();
+            if completed >= total_blocks {
+                info!("[Discrete] All {total_blocks} blocks validated. Done.");
+                break;
+            }
+            let failed = total_blocks - completed;
+            warn!(
+                "[Discrete] Finished: {completed}/{total_blocks} succeeded, {failed} failed. Check worker error logs above."
             );
             break;
         }
-        debug!(
-            "[Discrete] Progress: {completed}/{total_blocks} completed, {pending} pending"
-        );
+
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            info!("[Discrete] Progress: {completed}/{total_blocks} completed, {pending} pending");
+            last_log = Instant::now();
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 

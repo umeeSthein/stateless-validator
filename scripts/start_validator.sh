@@ -15,7 +15,7 @@ DATA_DIR="/home/fft/coverage_online"
 RPC_ENDPOINT="https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
 WITNESS_ENDPOINT="http://localhost:8600,https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
 GENESIS_FILE="/home/fft/coverage_online/genesis.json"
-START_BLOCK=""
+START_BLOCK=""  # Leave empty to auto-detect from RPC (latest - 5)
 
 # Logging
 LOG_FILE_DIRECTORY="/home/fft/coverage_online/logs"
@@ -69,7 +69,7 @@ Core:
   --rpc-endpoint URL                      Ethereum RPC endpoint
   --witness-endpoint URL[,URL]            Witness endpoint (primary[,fallback])
   --genesis-file PATH                     Genesis JSON file
-  --start-block HASH                      Trusted start block hash (not needed with --discrete-blocks)
+  --start-block HASH                      Trusted start block hash (auto-detected if empty, not needed with --discrete-blocks)
   --binary PATH                           Path to the validator binary
 
 Logging:
@@ -131,8 +131,44 @@ ARGS=(
     --log.stdout-filter "$LOG_STDOUT_FILTER"
 )
 
-# Discrete mode does not need --start-block
-if [ -z "$DISCRETE_BLOCKS" ] && [ -n "$START_BLOCK" ]; then
+# Discrete mode does not need --start-block.
+# In continuous mode, auto-detect from RPC if not explicitly set.
+if [ -z "$DISCRETE_BLOCKS" ]; then
+    if [ -z "$START_BLOCK" ]; then
+        # Extract the first RPC URL (before any comma) for queries
+        QUERY_RPC="${RPC_ENDPOINT%%,*}"
+        echo "[INFO] No --start-block specified, fetching latest block from RPC..."
+
+        # eth_blockNumber → latest block number (hex)
+        LATEST_HEX=$(curl -sf -X POST "$QUERY_RPC" \
+            -H "Content-Type: application/json" \
+            -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
+            | grep -o '"result":"[^"]*"' | cut -d'"' -f4)
+
+        if [ -z "$LATEST_HEX" ]; then
+            echo "[ERROR] Failed to fetch latest block number from RPC"
+            exit 1
+        fi
+
+        LATEST_DEC=$((LATEST_HEX))
+        TARGET_DEC=$((LATEST_DEC - 5))
+        TARGET_HEX=$(printf "0x%x" "$TARGET_DEC")
+        echo "[INFO] Latest block: $LATEST_DEC, using block $TARGET_DEC ($TARGET_HEX) as start"
+
+        # eth_getBlockByNumber → get the block hash
+        BLOCK_HASH=$(curl -sf -X POST "$QUERY_RPC" \
+            -H "Content-Type: application/json" \
+            -d "{\"jsonrpc\":\"2.0\",\"method\":\"eth_getBlockByNumber\",\"params\":[\"$TARGET_HEX\",false],\"id\":2}" \
+            | grep -o '"hash":"0x[0-9a-fA-F]*"' | head -1 | cut -d'"' -f4)
+
+        if [ -z "$BLOCK_HASH" ]; then
+            echo "[ERROR] Failed to fetch block hash for block $TARGET_DEC"
+            exit 1
+        fi
+
+        START_BLOCK="$BLOCK_HASH"
+        echo "[INFO] Auto-detected start block: $START_BLOCK"
+    fi
     ARGS+=(--start-block "$START_BLOCK")
 fi
 
