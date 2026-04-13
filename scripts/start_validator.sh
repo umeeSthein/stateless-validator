@@ -31,9 +31,9 @@ COVERAGE_RESULTS_DIR="/home/fft/coverage_online/output/results"
 COVERAGE_BINARY=""
 LLVM_PROFDATA="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
 LLVM_COV="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov"
-COVERAGE_WORKERS="2"
-DISCRETE_BLOCKS="10001452,7301261,10000376,10001651,10000001,10004174,10003529,10002742,10001114"
-MAX_CONCURRENT_WITNESS_REQUESTS="4"
+COVERAGE_WORKERS="8"
+DISCRETE_BLOCKS="7301261,10000001,10000376,10001114,10001452,10001651,10002742,10003529,10004174"
+MAX_CONCURRENT_WITNESS_REQUESTS="3"
 
 # --- Parse arguments (override defaults) ---
 while [[ $# -gt 0 ]]; do
