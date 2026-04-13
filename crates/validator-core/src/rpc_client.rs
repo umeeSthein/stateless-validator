@@ -24,7 +24,7 @@ use revm::state::Bytecode;
 use salt::SaltWitness;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use tracing::{info, trace};
+use tracing::{debug, info, trace};
 
 use crate::{executor::verify_block_integrity, withdrawals::MptWitness};
 
@@ -190,8 +190,10 @@ pub struct RpcClient {
     data_providers: Vec<RootProvider<Optimism>>,
     /// Round-robin counter for selecting the next data provider.
     next_provider: AtomicUsize,
-    /// Witness provider for fetching SALT witness data.
+    /// Primary witness provider for fetching SALT witness data.
     pub witness_provider: RootProvider,
+    /// Optional fallback witness provider, used when the primary fails.
+    fallback_witness_provider: Option<RootProvider>,
     /// Optional dedicated provider for reporting validated blocks.
     report_provider: Option<RootProvider<Optimism>>,
     /// Configuration controlling verification behavior
@@ -206,6 +208,7 @@ impl Clone for RpcClient {
             data_providers: self.data_providers.clone(),
             next_provider: AtomicUsize::new(self.next_provider.load(Ordering::Relaxed)),
             witness_provider: self.witness_provider.clone(),
+            fallback_witness_provider: self.fallback_witness_provider.clone(),
             report_provider: self.report_provider.clone(),
             config: self.config.clone(),
             witness_semaphore: self.witness_semaphore.clone(),
@@ -267,11 +270,33 @@ impl RpcClient {
         let witness_semaphore =
             config.max_concurrent_witness_requests.map(|limit| Arc::new(Semaphore::new(limit)));
 
+        // Parse comma-separated witness API URLs: first is primary, second is fallback
+        let witness_urls: Vec<&str> = witness_api
+            .split(',')
+            .map(|url| url.trim())
+            .filter(|url| !url.is_empty())
+            .collect();
+        ensure!(!witness_urls.is_empty(), "At least one witness API URL is required");
+
+        let witness_provider = ProviderBuilder::default()
+            .connect_http(witness_urls[0].parse().context("Failed to parse primary witness API URL")?);
+
+        let fallback_witness_provider = if witness_urls.len() > 1 {
+            info!(
+                "Witness fallback endpoint configured: {}",
+                witness_urls[1]
+            );
+            Some(ProviderBuilder::default()
+                .connect_http(witness_urls[1].parse().context("Failed to parse fallback witness API URL")?))
+        } else {
+            None
+        };
+
         Ok(Self {
             data_providers,
             next_provider: AtomicUsize::new(0),
-            witness_provider: ProviderBuilder::default()
-                .connect_http(witness_api.parse().context("Failed to parse API URL")?),
+            witness_provider,
+            fallback_witness_provider,
             report_provider,
             config,
             witness_semaphore,
@@ -536,20 +561,28 @@ impl RpcClient {
         self.get_witness_from_rpc(number, hash).await
     }
 
-    /// Gets execution witness data via RPC.
+    /// Fetch raw witness string from a specific provider.
+    async fn fetch_witness_raw(
+        provider: &RootProvider,
+        number: u64,
+        hash: B256,
+    ) -> Result<String> {
+        let keys = WitnessRequestKeys { block_number: U64::from(number), block_hash: hash };
+        provider
+            .client()
+            .request("mega_getBlockWitness", (keys,))
+            .await
+            .map_err(|e| eyre!("Witness fetch failed for block {}: {}", number, e))
+    }
+
+    /// Gets execution witness data via RPC, falling back to the secondary endpoint on failure.
     async fn get_witness_from_rpc(
         &self,
         number: u64,
         hash: B256,
     ) -> Result<(SaltWitness, MptWitness)> {
         let start = Instant::now();
-        let keys = WitnessRequestKeys { block_number: U64::from(number), block_hash: hash };
-        let result: Result<String> = self
-            .witness_provider
-            .client()
-            .request("mega_getBlockWitness", (keys,))
-            .await
-            .map_err(|e| eyre!("Witness fetch failed for block {}: {}", number, e));
+        let result = Self::fetch_witness_raw(&self.witness_provider, number, hash).await;
 
         self.record_rpc(
             RpcMethod::MegaGetBlockWitness,
@@ -557,11 +590,30 @@ impl RpcClient {
             Some(start.elapsed().as_secs_f64()),
         );
 
-        if let Err(ref e) = result {
-            trace!(block_number = number, %hash, error = %e, "Worker mega_getBlockWitness failed");
-        }
-
-        let encoded = result?;
+        let encoded = match result {
+            Ok(data) => data,
+            Err(primary_err) => {
+                if let Some(ref fallback) = self.fallback_witness_provider {
+                    debug!(
+                        block_number = number,
+                        %hash,
+                        error = %primary_err,
+                        "Primary witness fetch failed, trying fallback"
+                    );
+                    let fallback_start = Instant::now();
+                    let fallback_result =
+                        Self::fetch_witness_raw(fallback, number, hash).await;
+                    self.record_rpc(
+                        RpcMethod::MegaGetBlockWitness,
+                        fallback_result.is_ok(),
+                        Some(fallback_start.elapsed().as_secs_f64()),
+                    );
+                    fallback_result?
+                } else {
+                    return Err(primary_err);
+                }
+            }
+        };
 
         let decode_start = Instant::now();
         let (salt_witness, mpt_witness) =
