@@ -688,37 +688,21 @@ async fn discrete_block_coverage(
     }
 
     // Step 3: Wait for all blocks to be validated.
-    // Workers consume from pending queue and store results. When pending is empty and
-    // workers are idle, all blocks have been attempted (successfully or not).
+    // complete_validation is called for EVERY block (success or failure), so we
+    // simply wait until completed_result_count reaches the total.
     let mut last_log = Instant::now();
     loop {
         let completed = validator_db.completed_result_count();
-        let pending = validator_db.pending_task_count();
 
         if completed >= total_blocks {
-            info!("[Discrete] All {total_blocks} blocks validated successfully. Done.");
-            break;
-        }
-
-        // If pending queue is drained but not all completed, some blocks failed.
-        // Give workers a moment to finish in-flight tasks, then report and exit.
-        if pending == 0 && completed < total_blocks {
-            // Wait a bit for in-flight validations to land
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let completed = validator_db.completed_result_count();
-            if completed >= total_blocks {
-                info!("[Discrete] All {total_blocks} blocks validated. Done.");
-                break;
-            }
-            let failed = total_blocks - completed;
-            warn!(
-                "[Discrete] Finished: {completed}/{total_blocks} succeeded, {failed} failed. Check worker error logs above."
-            );
+            info!("[Discrete] All {total_blocks} blocks processed. Done.");
             break;
         }
 
         if last_log.elapsed() >= Duration::from_secs(5) {
-            info!("[Discrete] Progress: {completed}/{total_blocks} completed, {pending} pending");
+            let pending = validator_db.pending_task_count();
+            let in_flight = total_blocks - completed - pending;
+            info!("[Discrete] Progress: {completed}/{total_blocks} completed, {in_flight} in-flight, {pending} pending");
             last_log = Instant::now();
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -810,182 +794,42 @@ async fn validate_one(
     let t0 = Instant::now();
     match validator_db.get_next_task()? {
         Some((block, witness, mpt_witness)) => {
-            let t_task = t0.elapsed();
             let block_number = block.header.number;
-            let tx_count = block.transactions.len() as u64;
-            let gas_used = block.header.gas_used;
-            debug!("[Worker {}] Validating block {}", worker_id, block_number);
-
-            let start = Instant::now();
-
-            // Prepare the contract map to be used by validation
-            let codehashes = extract_contract_codes(&witness);
-            let t_extract = start.elapsed();
-
-            let (mut contracts, missing_contracts) = validator_db.get_contract_codes(codehashes)?;
-            let t_cache = start.elapsed();
-
-            metrics::on_contract_cache_read(contracts.len() as u64, missing_contracts.len() as u64);
-
-            // Fetch missing contract codes via RPC concurrently and update the local DB
-            let codes = future::try_join_all(
-                missing_contracts.iter().map(|&hash| async move { client.get_code(hash).await }),
-            )
-            .await?;
-            let t_rpc = start.elapsed();
-
-            // Validate all fetched bytecodes match expected hashes
-            let new_bytecodes: Vec<_> = missing_contracts
-                .into_iter()
-                .zip(codes.iter())
-                .map(|(code_hash, bytes)| {
-                    let bytecode = Bytecode::new_raw(bytes.clone());
-                    let computed_hash = bytecode.hash_slow();
-
-                    ensure!(
-                        computed_hash == code_hash,
-                        "RPC provider returned bytecode with unexpected codehash: expected {code_hash:?}, got {computed_hash:?}",
-                    );
-
-                    Ok((computed_hash, bytecode))
-                })
-                .collect::<Result<_>>()?;
-
-            validator_db.add_contract_codes(&new_bytecodes)?;
-            let t_store = start.elapsed();
-            let missing_count = new_bytecodes.len();
-            contracts.extend(new_bytecodes);
-            let cached_count = contracts.len() as u64;
-
-            let pre_state_root = B256::from(witness.state_root()?);
-            let post_state_root = block.header.state_root;
-            let pre_withdrawals_root = mpt_witness.storage_root;
             let block_hash = block.header.hash;
-            let post_withdrawals_root = block
-                .header
-                .withdrawals_root
-                .ok_or(eyre::eyre!("Withdrawals root not found in block {block_hash}"))?;
 
-            // Validate the block. In coverage mode, spawn a subprocess so each block
-            // gets its own LLVM counter array (enabling parallel profraw generation).
-            // Without coverage, run in-process on the blocking thread pool.
-            let (validation_result, coverage_profraw_path) = if let Some(cov_state) = coverage {
-                let genesis_json = genesis_json
-                    .expect("genesis_json must be set in coverage mode")
-                    .clone();
-                let profraw_path = coverage::profraw_path(
-                    &cov_state.config.coverage_dir,
-                    block_number,
-                    block_hash,
-                );
-                let worker_input = coverage_worker::CoverageWorkerInput::new(
-                    &serde_json::from_str::<alloy_genesis::Genesis>(&genesis_json)?,
-                    &block,
-                    &witness,
-                    &mpt_witness,
-                    &contracts,
-                )?;
-                let coverage_dir = cov_state.config.coverage_dir.clone();
-                let profraw_out = profraw_path.clone();
-                let worker_output = task::spawn_blocking(move || {
-                    coverage_worker::spawn_coverage_worker(
-                        &worker_input,
-                        &coverage_dir,
-                        block_number,
-                        &profraw_out,
-                    )
-                })
-                .await
-                .map_err(|e| eyre::eyre!("Coverage worker task panicked: {e}"))??;
+            // Run the inner validation logic, catching any infrastructure errors.
+            // This ensures complete_validation is ALWAYS called even if contract
+            // fetching, subprocess spawning, etc. fail — otherwise the block would
+            // be consumed from the pending queue but never counted as completed.
+            let inner_result = validate_one_inner(
+                worker_id,
+                client,
+                validator_db,
+                chain_spec,
+                coverage,
+                coverage_analyzer,
+                genesis_json,
+                t0,
+                block,
+                witness,
+                mpt_witness,
+            )
+            .await;
 
-                let result: Result<(), String> = if worker_output.success {
-                    Ok(())
-                } else {
-                    Err(worker_output.error.unwrap_or_else(|| "unknown error".to_string()))
-                };
-                (result, Some(profraw_path))
-            } else {
-                let result = task::spawn_blocking(move || {
-                    validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None)
-                })
-                .await
-                .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
-
-                let result = match result {
-                    Ok(stats) => {
-                        metrics::on_validation_success(
-                            start.elapsed().as_secs_f64(),
-                            stats.witness_verification_time,
-                            stats.block_replay_time,
-                            stats.salt_update_time,
-                            tx_count,
-                            gas_used,
-                            stats.state_reads,
-                            stats.state_writes,
-                        );
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-                (result, None)
-            };
-            let t_validate = start.elapsed();
-
-            let (success, error_message) = match &validation_result {
-                Ok(()) => {
-                    info!(
-                        "[Worker {worker_id}] Validated block {block_number} \
-                         get_task={t_task_ms}ms extract={t_extract_ms}ms cache={t_cache_ms}ms \
-                         rpc={t_rpc_ms}ms store={t_store_ms}ms validate={t_validate_ms}ms \
-                         total={t_total_ms}ms cached={cached} missing={missing} txs={tx_count}",
-                        t_task_ms = t_task.as_millis(),
-                        t_extract_ms = t_extract.as_millis(),
-                        t_cache_ms = (t_cache - t_extract).as_millis(),
-                        t_rpc_ms = (t_rpc - t_cache).as_millis(),
-                        t_store_ms = (t_store - t_rpc).as_millis(),
-                        t_validate_ms = (t_validate - t_store).as_millis(),
-                        t_total_ms = t_validate.as_millis(),
-                        cached = cached_count,
-                        missing = missing_count,
-                    );
-                    (true, None)
-                }
+            let (success, error_message, roots) = match inner_result {
+                Ok(roots) => (true, None, Some(roots)),
                 Err(e) => {
                     error!("[Worker {worker_id}] Failed to validate block {block_number}: {e}");
-                    (false, Some(e.to_string()))
+                    (false, Some(format!("{e:#}")), None)
                 }
             };
             metrics::on_worker_task_done(worker_id, success);
 
-            // Inline coverage analysis: check if this block contributes new coverage
-            if let (Some(analyzer), Some(profraw_path)) = (coverage_analyzer, &coverage_profraw_path)
-                && profraw_path.is_file()
-            {
-                match analyzer.lock() {
-                    Ok(mut a) => {
-                        if let Err(e) = a.analyze_block(
-                            profraw_path,
-                            block_number,
-                            &format!("{block_hash:#x}"),
-                        ) {
-                            warn!(
-                                "[Worker {worker_id}] Coverage analysis failed for block {block_number}: {e}"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[Worker {worker_id}] Failed to lock coverage analyzer: {e}"
-                        );
-                    }
-                }
-            }
-
             validator_db.complete_validation(ValidationResult {
-                pre_state_root,
-                post_state_root,
-                pre_withdrawals_root,
-                post_withdrawals_root,
+                pre_state_root: roots.as_ref().map_or(B256::ZERO, |r| r.pre_state_root),
+                post_state_root: roots.as_ref().map_or(B256::ZERO, |r| r.post_state_root),
+                pre_withdrawals_root: roots.as_ref().map_or(B256::ZERO, |r| r.pre_withdrawals_root),
+                post_withdrawals_root: roots.as_ref().map_or(B256::ZERO, |r| r.post_withdrawals_root),
                 block_number,
                 block_hash,
                 success,
@@ -1118,6 +962,211 @@ async fn history_pruner(
 
         tokio::time::sleep(config.pruner_interval).await;
     }
+}
+
+/// State roots extracted during validation, needed for `complete_validation`.
+struct BlockRoots {
+    pre_state_root: B256,
+    post_state_root: B256,
+    pre_withdrawals_root: B256,
+    post_withdrawals_root: B256,
+}
+
+/// Inner logic for validate_one, separated so that errors can be caught
+/// and complete_validation is always called.
+#[allow(clippy::too_many_arguments)]
+async fn validate_one_inner(
+    worker_id: usize,
+    client: &RpcClient,
+    validator_db: &ValidatorDB,
+    chain_spec: Arc<ChainSpec>,
+    coverage: Option<&CoverageState>,
+    coverage_analyzer: Option<&Arc<Mutex<CoverageAnalyzer>>>,
+    genesis_json: Option<&Arc<String>>,
+    t0: Instant,
+    block: alloy_rpc_types_eth::Block<op_alloy_rpc_types::Transaction>,
+    witness: SaltWitness,
+    mpt_witness: validator_core::withdrawals::MptWitness,
+) -> Result<BlockRoots> {
+    let t_task = t0.elapsed();
+    let block_number = block.header.number;
+    let block_hash = block.header.hash;
+    let tx_count = block.transactions.len() as u64;
+    let gas_used = block.header.gas_used;
+    debug!("[Worker {}] Validating block {}", worker_id, block_number);
+
+    let start = Instant::now();
+
+    // Prepare the contract map to be used by validation
+    let codehashes = extract_contract_codes(&witness);
+    let t_extract = start.elapsed();
+
+    let (mut contracts, missing_contracts) = validator_db.get_contract_codes(codehashes)?;
+    let t_cache = start.elapsed();
+
+    metrics::on_contract_cache_read(contracts.len() as u64, missing_contracts.len() as u64);
+
+    // Fetch missing contract codes via RPC concurrently and update the local DB
+    let codes = future::try_join_all(
+        missing_contracts.iter().map(|&hash| async move { client.get_code(hash).await }),
+    )
+    .await?;
+    let t_rpc = start.elapsed();
+
+    // Validate all fetched bytecodes match expected hashes
+    let new_bytecodes: Vec<_> = missing_contracts
+        .into_iter()
+        .zip(codes.iter())
+        .map(|(code_hash, bytes)| {
+            let bytecode = Bytecode::new_raw(bytes.clone());
+            let computed_hash = bytecode.hash_slow();
+
+            ensure!(
+                computed_hash == code_hash,
+                "RPC provider returned bytecode with unexpected codehash: expected {code_hash:?}, got {computed_hash:?}",
+            );
+
+            Ok((computed_hash, bytecode))
+        })
+        .collect::<Result<_>>()?;
+
+    validator_db.add_contract_codes(&new_bytecodes)?;
+    let t_store = start.elapsed();
+    let missing_count = new_bytecodes.len();
+    contracts.extend(new_bytecodes);
+    let cached_count = contracts.len() as u64;
+
+    let pre_state_root = B256::from(witness.state_root()?);
+    let post_state_root = block.header.state_root;
+    let pre_withdrawals_root = mpt_witness.storage_root;
+    let post_withdrawals_root = block
+        .header
+        .withdrawals_root
+        .ok_or(eyre::eyre!("Withdrawals root not found in block {block_hash}"))?;
+
+    // Validate the block. In coverage mode, spawn a subprocess so each block
+    // gets its own LLVM counter array (enabling parallel profraw generation).
+    // Without coverage, run in-process on the blocking thread pool.
+    let (validation_result, coverage_profraw_path) = if let Some(cov_state) = coverage {
+        let genesis_json = genesis_json
+            .expect("genesis_json must be set in coverage mode")
+            .clone();
+        let profraw_path = coverage::profraw_path(
+            &cov_state.config.coverage_dir,
+            block_number,
+            block_hash,
+        );
+        let worker_input = coverage_worker::CoverageWorkerInput::new(
+            &serde_json::from_str::<alloy_genesis::Genesis>(&genesis_json)?,
+            &block,
+            &witness,
+            &mpt_witness,
+            &contracts,
+        )?;
+        let coverage_dir = cov_state.config.coverage_dir.clone();
+        let profraw_out = profraw_path.clone();
+        let worker_output = task::spawn_blocking(move || {
+            coverage_worker::spawn_coverage_worker(
+                &worker_input,
+                &coverage_dir,
+                block_number,
+                &profraw_out,
+            )
+        })
+        .await
+        .map_err(|e| eyre::eyre!("Coverage worker task panicked: {e}"))??;
+
+        let result: Result<(), String> = if worker_output.success {
+            Ok(())
+        } else {
+            Err(worker_output.error.unwrap_or_else(|| "unknown error".to_string()))
+        };
+        (result, Some(profraw_path))
+    } else {
+        let result = task::spawn_blocking(move || {
+            validate_block(&chain_spec, &block, witness, mpt_witness, &contracts, None)
+        })
+        .await
+        .map_err(|e| eyre::eyre!("Validation task panicked: {e}"))?;
+
+        let result = match result {
+            Ok(stats) => {
+                metrics::on_validation_success(
+                    start.elapsed().as_secs_f64(),
+                    stats.witness_verification_time,
+                    stats.block_replay_time,
+                    stats.salt_update_time,
+                    tx_count,
+                    gas_used,
+                    stats.state_reads,
+                    stats.state_writes,
+                );
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        (result, None)
+    };
+    let t_validate = start.elapsed();
+
+    match &validation_result {
+        Ok(()) => {
+            info!(
+                "[Worker {worker_id}] Validated block {block_number} \
+                 get_task={t_task_ms}ms extract={t_extract_ms}ms cache={t_cache_ms}ms \
+                 rpc={t_rpc_ms}ms store={t_store_ms}ms validate={t_validate_ms}ms \
+                 total={t_total_ms}ms cached={cached} missing={missing} txs={tx_count}",
+                t_task_ms = t_task.as_millis(),
+                t_extract_ms = t_extract.as_millis(),
+                t_cache_ms = (t_cache - t_extract).as_millis(),
+                t_rpc_ms = (t_rpc - t_cache).as_millis(),
+                t_store_ms = (t_store - t_rpc).as_millis(),
+                t_validate_ms = (t_validate - t_store).as_millis(),
+                t_total_ms = t_validate.as_millis(),
+                cached = cached_count,
+                missing = missing_count,
+            );
+        }
+        Err(e) => {
+            error!("[Worker {worker_id}] Block {block_number} validation error: {e}");
+        }
+    }
+
+    // Inline coverage analysis: check if this block contributes new coverage
+    if let (Some(analyzer), Some(profraw_path)) = (coverage_analyzer, &coverage_profraw_path)
+        && profraw_path.is_file()
+    {
+        match analyzer.lock() {
+            Ok(mut a) => {
+                if let Err(e) = a.analyze_block(
+                    profraw_path,
+                    block_number,
+                    &format!("{block_hash:#x}"),
+                ) {
+                    warn!(
+                        "[Worker {worker_id}] Coverage analysis failed for block {block_number}: {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "[Worker {worker_id}] Failed to lock coverage analyzer: {e}"
+                );
+            }
+        }
+    }
+
+    // Propagate validation failure as an error so the caller knows
+    if let Err(e) = validation_result {
+        return Err(eyre::eyre!("Block {block_number} validation failed: {e}"));
+    }
+
+    Ok(BlockRoots {
+        pre_state_root,
+        post_state_root,
+        pre_withdrawals_root,
+        post_withdrawals_root,
+    })
 }
 
 /// Returns all contract addresses and their code hashes from the witness.

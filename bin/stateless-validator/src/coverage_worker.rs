@@ -225,8 +225,13 @@ pub fn spawn_coverage_worker(
     // Clean up input file
     let _ = fs::remove_file(&input_path);
 
+    // Log subprocess stderr so errors are visible in the main process logs
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        eprintln!("[CoverageWorker block={block_number}] stderr:\n{stderr}");
+    }
+
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         // Try to parse stdout for structured output even on failure
         if let Ok(worker_output) =
             serde_json::from_slice::<CoverageWorkerOutput>(&output.stdout)
@@ -234,7 +239,7 @@ pub fn spawn_coverage_worker(
             return Ok(worker_output);
         }
         return Err(eyre::eyre!(
-            "coverage worker exited with {}: {stderr}",
+            "coverage worker block {block_number} exited with {}: {stderr}",
             output.status
         ));
     }

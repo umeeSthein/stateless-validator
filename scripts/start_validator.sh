@@ -13,7 +13,7 @@ PID_FILE="$SCRIPT_DIR/stateless-validator.pid"
 # --- Default values (edit as needed) ---
 DATA_DIR="/home/fft/coverage_online"
 RPC_ENDPOINT="https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
-WITNESS_ENDPOINT="http://localhost:8600,https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
+WITNESS_ENDPOINT="https://mainnet.megaeth.com/rpc?vip=1&u=krabat&v=5184000&s=mafia&verify=1770540506-oqRDU%2BGSRxw0YrYEzMFqrqwYBntaZrP8TvE38ILVt%2Fs%3D"
 GENESIS_FILE="/home/fft/coverage_online/genesis.json"
 START_BLOCK=""
 
