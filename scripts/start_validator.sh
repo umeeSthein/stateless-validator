@@ -32,7 +32,7 @@ COVERAGE_BINARY=""
 LLVM_PROFDATA="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata"
 LLVM_COV="/home/fft/.rustup/toolchains/nightly-2026-02-03-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-cov"
 COVERAGE_WORKERS="4"
-DISCRETE_BLOCKS=""
+DISCRETE_BLOCKS="10001452,7301261,10000376,10001651,10000001,10004174,10003529,10002742,10001114"
 MAX_CONCURRENT_WITNESS_REQUESTS="5"
 
 # --- Parse arguments (override defaults) ---
